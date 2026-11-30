@@ -1,6 +1,11 @@
-# Webcam Draw
+# ASCII Christmas
 
-Draw in the air with your index finger. It uses MediaPipe hand tracking and OpenCV.
+Decorate an ASCII-art Christmas tree with hand gestures. It uses MediaPipe hand tracking and OpenCV.
+
+It opens two windows side by side:
+
+- **Webcam**: your camera with the tracked hand skeleton, the current gesture and the twirl trail
+- **ASCII Christmas**: the tree, lights, star, presents and snow as coloured ASCII art on black
 
 ## Setup
 
@@ -15,15 +20,29 @@ On macOS, give your terminal camera access in System Settings → Privacy & Secu
 
 ## Gestures
 
-| Gesture | Action |
+| Gesture | Effect |
 |---|---|
-| Index finger up | Draw |
-| Index + middle up | Move without drawing; hover the top toolbar to pick a color, the eraser, or clear |
-| Open palm, held ~1 s | Clear the canvas |
-| Fist / anything else | Pause |
+| Twirl your index finger in circles | Lights and tinsel wind around the tree from the top down, then ornaments appear (~3 circles to fully light it) |
+| Clap | A glowing star pops onto the top with a burst of sparkles |
+| Wave / move your hand | Presents drop in and land under the tree |
+| Open palm | It starts snowing; snow piles up on the ground, the branches and the presents |
+| Fist, held ~1 s | Reset to a bare tree |
+
+Effects build up and stay until you reset.
 
 ## Keys
 
-`q`/`Esc` quit · `c` clear · `s` save to `drawings/` · `+`/`-` brush size
+Keys work with either window focused. Closing either window quits.
 
-Options: `--camera N`, `--width`, `--height`, `--smoothing 0..1`
+`q`/`Esc` quit · `r` reset · `s` save both windows to `screenshots/`
+
+Without gestures: `l` lights +25% · `x` star · `p` present · `n` snow on/off
+
+Options: `--camera N`, `--width`, `--height`, `--cell W H` (character cell size in pixels, default `10 18`)
+
+## Files
+
+- `webcam_draw.py`: camera, hand tracking, the two windows and the main loop
+- `gestures.py`: hand poses plus twirl, clap, motion and hold detection
+- `xmas_scene.py`: the tree, lights, ornaments, star, presents and snow
+- `ascii_render.py`: the glyph atlas, grid rendering and the glow

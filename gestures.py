@@ -10,6 +10,7 @@ from dataclasses import dataclass
 WRIST = 0
 THUMB_TIP, THUMB_IP = 4, 3
 INDEX_TIP = 8
+MIDDLE_TIP = 12
 FINGER_TIPS = (8, 12, 16, 20)   # index, middle, ring, pinky
 FINGER_PIPS = (6, 10, 14, 18)
 INDEX_MCP, MIDDLE_MCP, PINKY_MCP = 5, 9, 17
@@ -50,6 +51,8 @@ class Hand:
     palm: tuple[float, float]      # palm centre, pixels
     wrist: tuple[float, float]
     size: float                    # wrist -> middle knuckle, pixels
+    thumb: tuple[float, float] = (0.0, 0.0)    # thumb tip
+    middle: tuple[float, float] = (0.0, 0.0)   # middle fingertip
 
 
 def _dist(a, b) -> float:
@@ -72,7 +75,8 @@ def hands_from_result(result, w: int, h: int) -> list[Hand]:
         knuckles = [px(WRIST), px(INDEX_MCP), px(MIDDLE_MCP), px(PINKY_MCP)]
         palm = (sum(p[0] for p in knuckles) / 4, sum(p[1] for p in knuckles) / 4)
         size = max(_dist(px(WRIST), px(MIDDLE_MCP)), 1.0)
-        hands.append(Hand(key, classify_pose(fingers_up(lm)), px(INDEX_TIP), palm, px(WRIST), size))
+        hands.append(Hand(key, classify_pose(fingers_up(lm)), px(INDEX_TIP), palm, px(WRIST), size,
+                          px(THUMB_TIP), px(MIDDLE_TIP)))
     return hands
 
 
@@ -177,41 +181,49 @@ class ClapDetector:
         return False
 
 
-class MotionMeter:
-    """Accumulates hand movement energy; each time it fills up, a present is earned."""
+class SnapDetector:
+    """A finger snap: thumb and middle fingertip pressed together, then flicked apart in a
+    split second while the middle finger slaps down into the palm.
 
-    def __init__(self, floor: float = 2.0, threshold: float = 5.0, decay: float = 0.5):
-        self.floor = floor            # hand-sizes per second that count as "still"
-        self.threshold = threshold
-        self.decay = decay
-        self.energy = 0.0
-        self.prev: dict[str, tuple[float, float, float]] = {}
+    The slap (middle tip ending up closer to the wrist) is what tells a snap apart from
+    just opening the hand. MediaPipe often loses the hand for a frame in the blur of a
+    snap, so a missing hand keeps the detector armed for the short window."""
+
+    def __init__(self, touch: float = 0.40, apart: float = 0.65, window: float = 0.22,
+                 cooldown: float = 0.45):
+        self.touch = touch            # thumb-middle distance (hand sizes) that counts as pressed
+        self.apart = apart            # ...and as flicked apart
+        self.window = window          # seconds from the last pressed frame to the flick
+        self.cooldown = cooldown
+        self.pressed_frames = 0
+        self.armed_at: float | None = None
+        self.arm_reach = 0.0          # middle tip -> wrist while pressed (hand sizes)
+        self.ready_at = 0.0
 
     @property
-    def level(self) -> float:
-        return min(1.0, self.energy / self.threshold)
+    def armed(self) -> bool:
+        return self.armed_at is not None
 
-    def update(self, t: float, dt: float, hands: list[Hand]) -> list[float]:
-        """Return x positions (pixels) where presents should spawn."""
-        spawned: list[float] = []
-        self.energy = max(0.0, self.energy - self.decay * dt)
-        current = {}
-        for h in hands:
-            current[h.key] = (t, *h.wrist)
-            p = self.prev.get(h.key)
-            if p is None or h.pose in ("point", "fist"):
-                continue
-            pdt = t - p[0]
-            if pdt <= 0 or pdt > 0.2:
-                continue
-            speed = _dist(h.wrist, p[1:]) / h.size / pdt
-            if speed > self.floor:
-                self.energy += (speed - self.floor) * pdt
-            if self.energy >= self.threshold:
-                self.energy = 0.0
-                spawned.append(h.palm[0])
-        self.prev = current
-        return spawned
+    def update(self, t: float, hand: Hand | None) -> bool:
+        if self.armed_at is not None and t - self.armed_at > self.window:
+            self.armed_at = None
+        if hand is None:
+            self.pressed_frames = 0
+            return False
+        gap = _dist(hand.thumb, hand.middle) / hand.size
+        reach = _dist(hand.middle, hand.wrist) / hand.size
+        if gap < self.touch:
+            self.pressed_frames += 1
+            if self.pressed_frames >= 2:              # held for a moment, not a passing touch
+                self.armed_at, self.arm_reach = t, reach
+            return False
+        self.pressed_frames = 0
+        if (self.armed_at is not None and gap > self.apart and reach < self.arm_reach * 0.9
+                and t >= self.ready_at):
+            self.armed_at = None
+            self.ready_at = t + self.cooldown
+            return True
+        return False
 
 
 class HoldTimer:

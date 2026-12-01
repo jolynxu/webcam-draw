@@ -10,6 +10,9 @@ It opens two windows side by side:
   moon, twinkling stars, shooting stars, snowy hills with little pines) fades in around it.
   Keep twirling and the lights cascade down from the top.
 
+Both windows open sized to fit your screen. You can resize either one freely, and the picture
+scales to fill it while keeping its shape.
+
 The art is drawn with a real monospace font (Menlo on macOS, else SF Mono or DejaVu Sans Mono)
 through Pillow. If none of those fonts exists, it falls back to OpenCV's built-in font.
 
@@ -30,7 +33,7 @@ On macOS, give your terminal camera access in System Settings → Privacy & Secu
 |---|---|
 | Twirl your index finger in circles | About half a circle sets the tree swirling into existence (~2.5 s, in the direction you twirl). Once it stands, keep twirling: lights, tinsel and ornaments cascade down from the top (~3 circles to fully light it) |
 | Clap | A glowing star pops onto the top with a burst of sparkles (once the tree stands) |
-| Wave / move your hand | Presents drop in and land under the tree (once the tree stands) |
+| Snap your fingers | A present pops into being in a burst of glitter where you snapped and drops under the tree (once the tree stands) |
 | Open palm | It starts snowing; snow piles up on the ground, the branches and the presents |
 | Fist, held ~1 s | The tree swirls back up and away, and the screen goes black again |
 
@@ -49,7 +52,9 @@ Effects build up and stay until you reset.
 - While you twirl, a spark races along the light string to each newly lit bulb.
 - Tinsel shimmers, baubles swing and glint, and candy canes flash.
 - The star's rays turn, sparkles orbit it, and a lens flare pulses.
-- Presents squash and bounce when they land, and their bows wiggle now and then.
+- Presents are wrapped 3D boxes with a lid, a shaded side, patterned paper, a ribbon and a bow.
+  They glide down trailing glitter, squash and bounce when they land with a puff of snow, stack
+  on each other's lids, and now and then a glint runs along the ribbon or the bow wiggles.
 - Snowflakes tumble in three layers of depth, drift with the wind and puff up when they land.
 
 ## Sound
@@ -62,8 +67,8 @@ Every gesture and animation has its own sound, synthesized when the app starts (
   chord with sleigh bells and a soft boom.
 - Each bulb plays a music-box note, high at the top of the tree and low at the bottom, so the
   lights cascade as a falling melody. Ornaments go *ting*, and a full tree gets a rising run.
-- Clap: a pop, a fizz and a cascade of bells. Presents swoosh down and land with a thud and a
-  jingle, panned to where they land.
+- Clap: a pop, a fizz and a cascade of bells. A snap summons a present with a magic twinkle;
+  it swooshes down and lands with a thud and a jingle, panned to where it lands.
 - Snow starts with a wind chime over a soft wind that follows the snowfall. A shooting star
   glides across the speakers, and the reset whooshes everything away.
 
@@ -81,7 +86,8 @@ Options:
 
 - `--camera N`: which camera to use
 - `--width`, `--height`: webcam capture size
-- `--scene-size W H`: size of the ASCII window in pixels (default `1600 900`)
+- `--scene-size W H`: resolution the ASCII scene is drawn at, in pixels (default `1600 900`). The
+  window itself can be any size.
 - `--cell W H`: character cell size in pixels; smaller means more detail (default `8 14`, a 200×64 grid)
 - `--font PATH`: use a different monospace `.ttf`/`.ttc` font
 - `--mute`: start with the sound off; `--volume V`: sound volume from 0 to 1 (default `0.8`)
@@ -89,7 +95,9 @@ Options:
 ## Files
 
 - `webcam_draw.py`: camera, hand tracking, the two windows and the main loop
-- `gestures.py`: hand poses plus twirl, clap, motion and hold detection
+- `gestures.py`: hand poses plus twirl, clap, snap and hold detection
+- `window_fit.py`: makes the windows resizable on macOS (OpenCV's Cocoa windows don't scale
+  their picture on their own)
 - `xmas_scene.py`: the scenery, tree, lights, ornaments, star, presents, snow and their animations
 - `sfx.py`: the synthesized sound effects and the audio mixer
 - `ascii_render.py`: the font glyph atlas, grid rendering, free-moving glyph sprites, the glow and the tree sway

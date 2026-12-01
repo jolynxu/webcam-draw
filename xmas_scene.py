@@ -93,7 +93,8 @@ PRESENT_STYLES = [  # box, ribbon, wrapping-paper pattern
     (rgb(240, 176, 40), rgb(36, 150, 70), "dots"),
     (rgb(28, 120, 120), rgb(255, 120, 160), "checks"),
 ]
-PRESENT_SIZES = [(9, 3), (11, 3), (11, 4), (13, 4), (15, 5), (9, 4), (13, 5)]  # width (odd), body rows
+# front width (odd), front rows, depth (how far the lid and right side recede)
+PRESENT_SIZES = [(9, 3, 1), (11, 3, 1), (11, 4, 2), (13, 4, 2), (15, 5, 2), (7, 4, 1), (17, 2, 2), (9, 5, 1)]
 BOW_FRAMES = ["(\\o/)", "<\\o/>"]
 
 STAR_SMALL = [
@@ -179,6 +180,9 @@ class Present:
     base: "Present | None" = None
     has_top: bool = False
     cells: list = field(default_factory=list)
+    depth: int = 1
+    bow_c: int = 0            # column of the bow's knot
+    sprite: tuple = ()        # (dr, dc, glyph idx, colours) arrays for drawing it in flight
 
 
 @dataclass
@@ -728,21 +732,29 @@ class Scene:
         sizes = PRESENT_SIZES[:]
         first = self.rng.choice(sizes)
         sizes.sort(key=lambda s: (s != first, s[0] * s[1]))  # chosen size, else smallest first
-        for w, body in sizes:
-            h = body + 1
+        for fw, body, depth in sizes:
+            w, h = fw + depth, 1 + depth + body
             spot = self._find_spot(w, h, col)
             if spot is None:
                 continue
             row, c0, base = spot
+            # It pops into being just above where you snapped, then drops onto its spot.
             start_x = float(min(max(col - w / 2, 0), self.C - w))
-            p = Present(w, h, row, c0, self.rng.choice(PRESENT_STYLES), start_x, float(-h - 1),
-                        self.rng.uniform(0, 4), base=base)
-            p.cells = _present_cells(w, body, p.style)
+            start_y = float(max(-h, row - 13 - self.rng.uniform(0, 3)))
+            style = self.rng.choice(PRESENT_STYLES)
+            p = Present(w, h, row, c0, style, start_x, start_y, self.rng.uniform(0, 4), vy=4.0,
+                        base=base, depth=depth)
+            p.cells, p.bow_c = _present_cells(fw, body, depth, style)
+            p.sprite = (np.array([c[0] for c in p.cells], np.float32),
+                        np.array([c[1] for c in p.cells], np.float32),
+                        np.array([ord(c[2]) - FIRST + (N_GLYPHS if c[4] else 0) for c in p.cells], np.intp),
+                        np.array([c[3] for c in p.cells], np.float32))
             if base is not None:
                 base.has_top = True
             self.presents.append(p)
+            self._burst(start_x + w / 2, start_y + h / 2, 22, (5, 16), (0.3, 0.8), [style[1], GOLD, WHITE])
             self.toast("+1 present")
-            self._emit("present", x=(c0 + w / 2) / self.C)
+            self._emit("present", x=(start_x + w / 2) / self.C)
             return True
         return False
 
@@ -764,11 +776,12 @@ class Scene:
                 best = (d, c0)
         if best is not None:
             return self.ground - h + 1, best[1], None
-        bases = [p for p in self.presents if p.base is None and not p.has_top and p.w >= w + 2]
+        bases = [p for p in self.presents if p.base is None and not p.has_top and p.w - p.depth >= w + 1]
         if not bases:
             return None
         p = min(bases, key=lambda p: abs(p.col + p.w / 2 - pref_col))
-        return p.row - h + 1, p.col + (p.w - w) // 2, p
+        # Sits on the back of its lid, leaving the lid's front edge showing.
+        return p.row + p.depth - h, p.col + (p.w - w + 1) // 2, p
 
     # ================================================================ update
 
@@ -779,15 +792,25 @@ class Scene:
         for p in self.presents:
             if p.landed_at is not None:
                 continue
-            p.vy += 50 * dt
+            p.vy += 60 * dt
             p.y += p.vy * dt
-            p.x += (p.col - p.x) * min(1.0, 8 * dt)
+            p.x += (p.col - p.x) * min(1.0, 7 * dt)
+            if self.rng.random() < 0.7:                       # a trail of glitter
+                self.particles.append(Particle(p.x + self.rng.uniform(0, p.w), p.y + self.rng.uniform(0, 1),
+                                               self.rng.uniform(-2, 2), -self.rng.uniform(1, 4), 0.5, 0.5,
+                                               self.rng.choice([p.style[1], GOLD, WHITE])))
             if p.y >= p.row:
                 p.y, p.x, p.landed_at = float(p.row), float(p.col), t
                 self._emit("land", x=(p.col + p.w / 2) / self.C, w=p.w)
-                for dc in range(p.w):
-                    if 0 <= p.row < self.R and 0 <= p.col + dc < self.C:
-                        self.present_cap[p.row, p.col + dc] = True
+                bottom = p.row + p.h - 1
+                for side in (-1, 1):                          # snow puffs out from under it
+                    for _ in range(5):
+                        x = p.col + (0 if side < 0 else p.w - 1)
+                        self.particles.append(Particle(x, bottom, side * self.rng.uniform(4, 12),
+                                                       -self.rng.uniform(1, 5), 0.4, 0.4, SNOW))
+                for dr, dc, *_ in p.cells:                    # snow can settle on the lid
+                    if dr <= p.depth and 0 <= p.row + dr < self.R and 0 <= p.col + dc < self.C:
+                        self.present_cap[p.row + dr, p.col + dc] = True
 
         alive = []
         for q in self.particles:
@@ -1094,10 +1117,6 @@ class Scene:
 
         self._draw_star(grid)
 
-        for p in self.presents:
-            if p.landed_at is None:
-                self._draw_present(grid, p)
-
         # --- warm pool of light on the snow under a lit tree
         if self.progress > 0 and self.build > 0:
             pulse = (0.8 + 0.2 * math.sin(t * 2.0)) * min(1.0, self.build)
@@ -1105,6 +1124,18 @@ class Scene:
             g = self.ground
             grid.glow[g - 1:g + 2, max(0, self.cx - half):self.cx + half + 1] += np.array(
                 scale(rgb(255, 170, 90), 0.05 * self.progress * pulse), np.float32)
+
+        # Presents in flight are drawn as sprites; blank the cells behind them so they
+        # read as solid boxes rather than see-through ones.
+        for p in self.presents:
+            if p.landed_at is None and p.sprite:
+                dr, dc = p.sprite[0], p.sprite[1]
+                cc = np.round(p.x + dc).astype(int)
+                for rr in (np.floor(p.y + dr).astype(int), np.floor(p.y + dr).astype(int) + 1):
+                    ok = (rr >= 0) & (rr < R) & (cc >= 0) & (cc < C)
+                    grid.chars[rr[ok], cc[ok]] = 0
+                    grid.colors[rr[ok], cc[ok]] = 0
+                    grid.glow[rr[ok], cc[ok]] = 0
 
         if self.toast_text and t - self.toast_t < 1.8:
             a = 1.0 - max(0.0, (t - self.toast_t - 1.2) / 0.6)
@@ -1129,6 +1160,10 @@ class Scene:
         self._flight_sprites(add)
         self._vortex_sprites(add)
         self._path_sprites(add)
+        for p in self.presents:                       # presents in flight glide, not hop
+            if p.landed_at is None and p.sprite:
+                dr, dc, idx, col = p.sprite
+                add(p.x + dc, p.y + dr, idx, col)
 
         for q in self.particles:
             k = q.life / q.max_life
@@ -1302,21 +1337,29 @@ class Scene:
             wiggle = age < 0.7 or ((t + p.phase) % 4.0) < 0.35
         bow = BOW_FRAMES[int(t * 10) % 2] if wiggle else BOW_FRAMES[0]
         r0, c0 = int(round(p.y)) + off, int(round(p.x))
-        mid = p.w // 2
+        band = p.depth + 1 + (p.h - p.depth - 2) // 2
+        # A glint runs along the ribbon every few seconds.
+        glint = int(((t + p.phase) % 3.5) * 24) - 2
+        warm = 0.92 + 0.08 * math.sin(t * 2.0 + p.phase)       # lit by the tree
         for dr, dc, ch, col, bold in p.cells:
-            if dr == 0 and abs(dc - mid) <= 2:
-                ch = bow[dc - mid + 2]
+            if dr == 0 and abs(dc - p.bow_c) <= 2:
+                ch = bow[dc - p.bow_c + 2]
             r = r0 + dr + (1 if squash and dr < p.h - 1 else 0)
             c = c0 + dc
-            if 0 <= r < self.R and 0 <= c < self.C:
-                if p.landed_at is not None:
-                    k = self.caps[r, c]
-                    if k > 0.2:
-                        col = mix(col, SNOW, min(0.85, k))
-                grid.put(r, c, ch, col, 0.0, bold)
+            if not (0 <= r < self.R and 0 <= c < self.C):
+                continue
+            col = scale(col, warm)
+            glow = 0.0
+            if dr == band and abs(dc - glint) <= 1 and dc < p.w - p.depth:
+                k = 1.0 - abs(dc - glint) * 0.5
+                col, glow = mix(col, WHITE, 0.7 * k), 0.4 * k
+            k = self.caps[r, c]
+            if k > 0.2:
+                col = mix(col, SNOW, min(0.85, k))
+            grid.put(r, c, ch, col, glow, bold)
         # An occasional sparkle pops off the bow.
-        if p.landed_at is not None and ((t + p.phase * 1.7) % 5.0) < 0.2:
-            grid.put(r0 - 1, c0 + mid + (1 if int(p.phase * 10) % 2 else -1), "+", WHITE, 0.8)
+        if ((t + p.phase * 1.7) % 5.0) < 0.2:
+            grid.put(r0 - 1, c0 + p.bow_c + (1 if int(p.phase * 10) % 2 else -1), "+", WHITE, 0.8)
 
     def _draw_star(self, grid: Grid) -> None:
         if self.star_t is None:
@@ -1385,37 +1428,71 @@ class Scene:
                         grid.put(r, c, "-", scale(STAR_CORE, 0.6 * k), 0.4 * k)
 
 
-def _present_cells(w: int, body: int, style) -> list:
-    """Cells (dr, dc, ch, color, bold) for a wrapped box: lid row with a bow, then the box."""
+def _present_cells(w: int, body: int, depth: int, style) -> tuple[list, int]:
+    """A wrapped box drawn in oblique 3D: the lid recedes up and to the right by `depth`
+    rows, and the right side shows. Lit from the upper left: bright lid, mid front, dark
+    side. The ribbon runs over the lid and down the front, the band wraps round the side,
+    and a bow sits on top. Returns cells (dr, dc, ch, colour, bold) and the bow's column."""
     box, ribbon, pattern = style
-    paper = scale(box, 0.72)
     mid = w // 2
-    cells = []
-    for dc in range(1, w - 1):                        # lid; the bow chars are swapped in when drawn
-        if abs(dc - mid) <= 2:
-            cells.append((0, dc, BOW_FRAMES[0][dc - mid + 2], ribbon, True))
-        else:
-            cells.append((0, dc, "_", box, False))
-    band = 1 + body // 2
-    for dr in range(1, body + 1):
-        bottom = dr == body
-        for dc in range(w):
-            if dc in (0, w - 1):
-                cells.append((dr, dc, "|", box, False))
-            elif dc == mid:
-                cells.append((dr, dc, "+" if dr == band else "|", ribbon, True))
-            elif dr == band:
-                cells.append((dr, dc, "=", ribbon, False))
-            elif bottom:
-                cells.append((dr, dc, "_", box, False))
+    lid, side, edge = mix(box, WHITE, 0.32), scale(box, 0.45), scale(box, 0.95)
+    rib_side = scale(ribbon, 0.55)
+    D = depth
+    H = 1 + D + body
+    last = H - 1
+    band = D + 1 + (body - 1) // 2
+    cells: dict[tuple[int, int], tuple] = {}
+
+    def put(r, c, ch, col, bold=False):
+        cells[(r, c)] = (ch, col, bold)
+
+    def paper(r, c, k):
+        """Wrapping paper: a dim texture with a brighter pattern on top."""
+        if pattern == "stripes":
+            return ("\\", scale(mix(box, WHITE, 0.3), k)) if (r + c) % 3 == 0 else (":", scale(box, 0.42 * k))
+        if pattern == "dots":
+            return ("o", scale(mix(box, WHITE, 0.5), k)) if (c % 3 == 1 and r % 2 == 1) else ("#", scale(box, 0.34 * k))
+        if pattern == "checks":
+            return ("#", scale(box, 0.7 * k)) if (c // 2 + r) % 2 == 0 else (":", scale(box, 0.4 * k))
+        return ("*", mix(box, WHITE, 0.6)) if (c * 7 + r * 3) % 5 == 0 else (":", scale(box, 0.42 * k))
+
+    for c in range(D, D + w - 1):                       # back edge of the lid
+        put(0, c, "_", lid)
+    for j in range(1, D + 1):                           # the lid, receding
+        x0 = D - j
+        put(j, x0, "/", lid)
+        for c in range(x0 + 1, x0 + w - 1):
+            put(j, c, "_" if j == D else ":", lid if j == D else scale(lid, 0.4))
+        put(j, x0 + mid, "/", ribbon, True)
+        put(j, x0 + w - 1, "/", lid)
+        for c in range(x0 + w, D + w - 1):
+            put(j, c, ":", scale(side, 0.6))
+        put(j, D + w - 1, "|", side)
+    for r in range(D + 1, H):                           # the front
+        for c in range(w):
+            if c in (0, w - 1):
+                put(r, c, "|", edge)
+            elif c == mid:
+                put(r, c, "+" if r == band else "|", ribbon, True)
+            elif r == band:
+                put(r, c, "=", ribbon)
+            elif r == last:
+                put(r, c, "_", edge)
             else:
-                if pattern == "stripes":
-                    ch = "/" if (dr + dc) % 3 == 0 else " "
-                elif pattern == "dots":
-                    ch = "o" if (dc % 3 == 1 and dr % 2 == 1) else ("." if (dr + dc) % 2 == 0 else " ")
-                elif pattern == "checks":
-                    ch = ":" if (dc // 2 + dr) % 2 == 0 else " "
-                else:  # stars
-                    ch = "*" if (dc * 7 + dr * 3) % 5 == 0 else " "
-                cells.append((dr, dc, ch, paper, False))
-    return cells
+                ch, col = paper(r, c, 1.08 - 0.3 * c / w)
+                put(r, c, ch[0], col)
+        for k in range(D):                              # the right side
+            c = w + k
+            if r == last - k:
+                put(r, c, "/", side)
+            elif r < last - k:
+                if r == band:
+                    put(r, c, "=", rib_side)
+                else:
+                    put(r, c, "|" if k == D - 1 else ":", side if k == D - 1 else scale(side, 0.6))
+    bow_c = mid + (D + 1) // 2
+    put(0, bow_c - 3, "~", rib_side)                    # ribbon tails beside the bow
+    put(0, bow_c + 3, "~", rib_side)
+    for i in range(5):
+        put(0, bow_c - 2 + i, BOW_FRAMES[0][i], ribbon, True)
+    return [(r, c, ch, col, bold) for (r, c), (ch, col, bold) in sorted(cells.items())], bow_c

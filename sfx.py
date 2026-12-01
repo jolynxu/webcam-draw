@@ -224,10 +224,15 @@ def build_library() -> dict[str, np.ndarray]:
     keep("star", star(26, 9, True), 0.95, 0.3)
     keep("sparkle", star(12, 10, False), 0.7, 0.3)
 
-    # Presents: a falling swoosh, then a soft thud with a jingle.
+    # Presents: a snap summons one with a magic twinkle, it drops with a swoosh, then lands
+    # with a soft thud and a jingle.
     t = _t(0.45)
-    keep("present", _bandnoise(0.45, lambda s: 3500 * 2 ** (-4 * s), lambda s: 0.7, 31) *
-         np.sin(math.pi * t / 0.45) ** 2, 0.3, 0.1)
+    out = np.zeros(int(1.2 * SR))
+    for k, i in enumerate((14, 16, 15)):
+        _place(out, tone(midi_hz(penta(i)), 0.9, GLOCK), 0.045 * k, 0.55 - 0.1 * k)
+    _place(out, _bandnoise(0.45, lambda s: 3500 * 2 ** (-4 * s), lambda s: 0.7, 31) *
+           np.sin(math.pi * t / 0.45) ** 2 * 0.5, 0.08)
+    keep("present", out, 0.5, 0.3)
     for k, (f0, f1) in enumerate(((150, 70), (120, 55), (95, 42))):
         thud = _thud(f0, f1, 0.35) + 0.4 * _bandnoise(0.35, lambda _: 300, lambda _: 1.0, 40 + k) * \
             np.exp(-_t(0.35) / 0.03)
@@ -308,7 +313,7 @@ class Sfx:
 
     # Per-sound gains, so the mix stays balanced.
     GAIN = {"box": 0.30, "glock": 0.30, "tier": 0.55, "swirl": 0.9, "gust": 0.35, "built": 0.75,
-            "star": 0.75, "sparkle": 0.5, "present": 0.4, "land": 0.6, "poof": 0.35, "snow": 0.45,
+            "star": 0.75, "sparkle": 0.5, "present": 0.5, "land": 0.6, "poof": 0.35, "snow": 0.45,
             "dismantle": 0.6, "lit": 0.6, "meteor": 0.35, "nope": 0.35}
 
     def __init__(self, enabled: bool = True, volume: float = 0.8):

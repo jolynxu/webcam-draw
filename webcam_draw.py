@@ -7,7 +7,7 @@ Gestures
 --------
   Twirl your index finger in circles  -> the tree swirls in, then lights cascade down it
   Clap                                -> pop a glowing star on top
-  Wave / move your hand               -> presents drop under the tree
+  Snap your fingers                   -> a present pops in and drops under the tree
   Open palm                           -> make it snow
   Fist, held ~1 s                     -> the tree swirls away (reset)
 
@@ -35,7 +35,8 @@ from mediapipe.tasks.python import vision
 
 from ascii_render import GlyphAtlas, Grid, apply_sway, compose
 from sfx import Sfx
-from gestures import ClapDetector, Hand, HoldTimer, MotionMeter, TwirlDetector, hands_from_result
+from gestures import ClapDetector, Hand, HoldTimer, SnapDetector, TwirlDetector, hands_from_result
+from window_fit import WindowSizer, fit
 from xmas_scene import GOLD, SNOW, Scene, rgb, scale
 
 MODEL_URL = (
@@ -50,7 +51,7 @@ POSE_HINT = {
     "point": "pointing - twirl it!",
     "open": "open palm - snowing",
     "fist": "fist - hold to reset",
-    "other": "hand - wave for presents",
+    "other": "hand - snap for a present",
 }
 HAND_CONNECTIONS = (
     (0, 1), (1, 2), (2, 3), (3, 4),            # thumb
@@ -62,7 +63,7 @@ HAND_CONNECTIONS = (
 )
 SCENE_WINDOW = "ASCII Christmas"
 WEBCAM_WINDOW = "Webcam"
-HELP = "twirl finger: grow tree, then lights   clap: star   wave: presents   open palm: snow   fist: reset   |   [r]eset [m]ute [s]ave [q]uit"
+HELP = "twirl finger: grow tree, then lights   clap: star   snap: present   open palm: snow   fist: reset   |   [r]eset [m]ute [s]ave [q]uit"
 
 
 def ensure_model() -> Path:
@@ -91,7 +92,8 @@ def draw_hands(grid: Grid, hands: list[Hand], twirls: dict[str, TwirlDetector],
 
 
 def draw_webcam_overlay(frame: np.ndarray, result, hands: list[Hand],
-                        twirls: dict[str, TwirlDetector]) -> np.ndarray:
+                        twirls: dict[str, TwirlDetector], snaps: dict[str, SnapDetector],
+                        snapped: dict[str, float], now: float) -> np.ndarray:
     """Camera frame with each hand's skeleton, pose label and twirl trail."""
     out = frame.copy()
     h, w = out.shape[:2]
@@ -106,6 +108,11 @@ def draw_webcam_overlay(frame: np.ndarray, result, hands: list[Hand],
             trail = np.array(det.trail, np.int32).reshape(-1, 1, 2)
             cv2.polylines(out, [trail], False, GOLD, 3, cv2.LINE_AA)
         label = POSE_HINT[hand.pose]
+        snap = snaps.get(hand.key)
+        if now - snapped.get(hand.key, -10.0) < 0.6:
+            label = "* SNAP! *"
+        elif snap and snap.armed:
+            label = "ready... snap!"
         (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1)
         x = max(0, min(w - tw - 8, int(hand.wrist[0]) - tw // 2))
         y = min(h - base - 6, int(hand.wrist[1]) + 30)
@@ -119,8 +126,7 @@ def bar(v: float, n: int = 10) -> str:
     return "#" * k + "-" * (n - k)
 
 
-def draw_status(grid: Grid, scene: Scene, hands: list[Hand], fist_left: float | None,
-                motion_level: float) -> None:
+def draw_status(grid: Grid, scene: Scene, hands: list[Hand], fist_left: float | None) -> None:
     r = grid.rows - 1
     grid.text(r, 0, " " * grid.cols, (0, 0, 0), opaque_spaces=True)
     if fist_left is not None:
@@ -131,7 +137,7 @@ def draw_status(grid: Grid, scene: Scene, hands: list[Hand], fist_left: float | 
     stage = (f"tree [{bar(scene.build)}]" if scene.build < 1 or scene.dismantling
              else f"lights [{bar(scene.progress)}]")
     text = (f"{stage}  snow [{bar(scene.snow_level)}]  "
-            f"presents {len(scene.presents)}/{scene.MAX_PRESENTS} [{bar(motion_level, 5)}]  |  {gesture}")
+            f"presents {len(scene.presents)}/{scene.MAX_PRESENTS}  |  {gesture}")
     grid.text(r, 1, text[: grid.cols - 2], rgb(215, 215, 215))
     grid.text(r - 1, 0, " " * grid.cols, (0, 0, 0), opaque_spaces=True)
     grid.text(r - 1, 1, HELP[: grid.cols - 2], rgb(120, 130, 150))
@@ -185,17 +191,31 @@ def main() -> None:
 
     twirls: dict[str, TwirlDetector] = {}
     clap = ClapDetector()
-    motion = MotionMeter()
+    snaps: dict[str, SnapDetector] = {}
+    snapped: dict[str, float] = {}      # when each hand last snapped (for the webcam label)
+    sizer = WindowSizer()
     fist_hold = HoldTimer(1.2)
     start = prev = time.monotonic()
     last_ts = -1
 
+    # Lay the two windows out side by side so they fit on the screen. Both can be
+    # resized freely afterwards; each frame is fitted to whatever size they are.
+    scene_px = (cols * cw, rows * ch)
+    cam_size, scene_win = (w // 2, h // 2), scene_px
+    screen = sizer.screen_size()
+    if screen:
+        sw, sh = screen
+        cam_w = int(sw * 0.28)
+        cam_size = (cam_w, cam_w * h // w)
+        avail_w, avail_h = sw - cam_w - 12, sh - 40
+        k = min(1.0, avail_w / scene_px[0], avail_h / scene_px[1])
+        scene_win = (int(scene_px[0] * k), int(scene_px[1] * k))
     cv2.namedWindow(WEBCAM_WINDOW, cv2.WINDOW_NORMAL)
     cv2.namedWindow(SCENE_WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WEBCAM_WINDOW, w // 2, h // 2)
-    cv2.resizeWindow(SCENE_WINDOW, cols * cw, rows * ch)
+    cv2.resizeWindow(WEBCAM_WINDOW, *cam_size)
+    cv2.resizeWindow(SCENE_WINDOW, *scene_win)
     cv2.moveWindow(WEBCAM_WINDOW, 0, 40)
-    cv2.moveWindow(SCENE_WINDOW, w // 2 + 10, 40)
+    cv2.moveWindow(SCENE_WINDOW, cam_size[0] + 12, 40)
 
     while True:
         ok, frame = cap.read()
@@ -225,10 +245,15 @@ def main() -> None:
         for key, det in twirls.items():
             if key not in seen:
                 det.reset()
+        for hand in hands:
+            if snaps.setdefault(hand.key, SnapDetector()).update(now, hand):
+                snapped[hand.key] = now
+                scene.spawn_present((hand.thumb[0] + hand.middle[0]) / 2 * sx)
+        for key, det in snaps.items():
+            if key not in seen:
+                det.update(now, None)
         if clap.update(now, hands):
             scene.pop_star()
-        for x in motion.update(now, dt, hands):
-            scene.spawn_present(x * sx)
         if any(hd.pose == "open" for hd in hands):
             scene.snow(dt)
         if fist_hold.update(now, bool(hands) and all(hd.pose == "fist" for hd in hands)):
@@ -240,13 +265,13 @@ def main() -> None:
         sfx.set_wind(scene.snow_level)
         scene.draw(grid)
         draw_hands(grid, hands, twirls, sx, sy)
-        draw_status(grid, scene, hands, fist_hold.remaining(now), motion.level)
+        draw_status(grid, scene, hands, fist_hold.remaining(now))
         out = compose(atlas, grid, sprites=scene.sprites(cw, ch))
         apply_sway(out, *scene.sway(cw, ch))
-        cam = draw_webcam_overlay(frame, result, hands, twirls)
+        cam = draw_webcam_overlay(frame, result, hands, twirls, snaps, snapped, now)
 
-        cv2.imshow(SCENE_WINDOW, out)
-        cv2.imshow(WEBCAM_WINDOW, cam)
+        cv2.imshow(SCENE_WINDOW, fit(out, sizer.content_size(SCENE_WINDOW)))
+        cv2.imshow(WEBCAM_WINDOW, fit(cam, sizer.content_size(WEBCAM_WINDOW)))
         key = cv2.waitKey(1) & 0xFF
         if key in (ord("q"), 27):
             break

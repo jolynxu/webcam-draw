@@ -7,7 +7,8 @@ Most things live on a character grid (rows x cols): `Scene.update(t)` advances t
 animation and `Scene.draw(grid)` paints the grid. Things in motion (the flying tree
 characters, the vortex, sparks) are free-moving sprites from `Scene.sprites()`, so they
 glide pixel by pixel instead of hopping cell to cell. Gestures call `add_twirl`,
-`pop_star`, `spawn_present`, `snow` and `dismantle`.
+`pop_star`, `spawn_present`, `snow` and `dismantle`. Moments worth a sound effect are
+queued as events; the main loop collects them with `drain_events()`.
 """
 
 from __future__ import annotations
@@ -234,6 +235,7 @@ class Scene:
         self.top = self.fb - self.H + 1
         self.star_center = (self.top - 5.5, float(self.cx))
         self.now = 0.0
+        self.events: list[tuple[str, dict]] = []
         self._build_scenery()
         self._build_tree()
         self._build_decorations()
@@ -586,6 +588,7 @@ class Scene:
         self.toast_text: str | None = None
         self.toast_t = -10.0
         self.need_tree_t = -10.0
+        self.gust_t = -10.0
         self.blank_since = self.now
         for it in self.items:
             it.shown_at = None
@@ -597,6 +600,14 @@ class Scene:
     def built(self) -> bool:
         return self.build >= 1.0 and not self.dismantling
 
+    def _emit(self, name: str, **kw) -> None:
+        if len(self.events) < 256:
+            self.events.append((name, kw))
+
+    def drain_events(self) -> list[tuple[str, dict]]:
+        ev, self.events = self.events, []
+        return ev
+
     def toast(self, text: str) -> None:
         self.toast_text, self.toast_t = text, self.now
 
@@ -604,12 +615,14 @@ class Scene:
         if self.now - self.need_tree_t > 2.5 and not self.dismantling:
             self.need_tree_t = self.now
             self.toast("twirl a finger to grow the tree first")
+            self._emit("need_tree")
 
     def add_twirl(self, amount: float, direction: int = 1) -> None:
         """Twirl progress: the first ~half circle sets the tree growing; once it stands,
         more twirling lights it from the top down (~3 circles for all of it)."""
         if self.dismantling or amount <= 0:
             return
+        before = self.twirl_total
         self.twirl_total += amount
         self.vortex_energy = min(1.0, self.vortex_energy + amount * 6)
         if not self.committed:
@@ -618,7 +631,16 @@ class Scene:
                 self.committed = True
                 self.build_target = 1.0
                 self._burst(self.cx, self.ground - 3, 36, (8, 26), (0.5, 1.1), [MINT, GOLD, WHITE])
+                self._emit("commit")
+                self.gust_t = self.now
+            else:                                         # winding up: a rising note per step
+                step = int(self.twirl_total / self.COMMIT * 5)
+                if step > int(before / self.COMMIT * 5):
+                    self._emit("charge", step=step)
             return
+        if self.build < 1.0 and self.now - self.gust_t > 0.8:   # twirling harder mid-swirl
+            self.gust_t = self.now
+            self._emit("gust")
         if self.build >= 1.0:
             self.lights_target = min(1.0, self.lights_target + amount)
 
@@ -630,11 +652,15 @@ class Scene:
             self.reset()
             return
         self.dismantling = True
+        self._emit("dismantle")
         self.snow_level = 0.0
         self.lights_target = self.progress
+        for p in self.presents[:4]:
+            self._emit("poof", x=(p.x + p.w / 2) / self.C)
         for p in self.presents:                           # presents and star go poof
             self._burst(p.x + p.w / 2, p.y + p.h / 2, 14, (4, 14), (0.3, 0.8), [p.style[0], p.style[1], WHITE])
         if self.star_t is not None:
+            self._emit("poof", x=0.5)
             self._burst(self.cx, self.star_center[0], 40, (6, 22), (0.4, 1.0), [GOLD, STAR_CORE, WHITE])
         self.presents = []
         self.present_cap[:] = False
@@ -654,6 +680,7 @@ class Scene:
             if it.shown_at is None and it.threshold <= self.progress:
                 it.shown_at = self.now
                 if it.kind == "bulb":                     # each bulb pops with a few sparks
+                    self._emit("bulb", u=it.u, x=it.c / self.C)
                     for _ in range(3):
                         a = self.rng.uniform(0, 2 * math.pi)
                         spd = self.rng.uniform(3, 8)
@@ -664,6 +691,7 @@ class Scene:
         for o in self.ornaments:
             if o.shown_at is None and o.threshold <= self.progress:
                 o.shown_at = self.now
+                self._emit("ornament", x=o.c / self.C)
 
     def pop_star(self) -> bool:
         if not self.built:
@@ -673,6 +701,7 @@ class Scene:
         self.star_t = self.now
         self._burst(self.cx, self.star_center[0], 80, (6, 24), (0.7, 1.6), [GOLD, STAR_CORE, WHITE])
         self.toast("* STAR! *" if first else "* sparkle! *")
+        self._emit("star", first=first)
         return True
 
     def snow(self, dt: float) -> None:
@@ -680,6 +709,7 @@ class Scene:
             return
         if self.snow_level == 0:
             self.toast("* let it snow *")
+            self._emit("snow")
         self.snow_level = min(1.0, self.snow_level + dt * 0.4)
 
     def toggle_snow(self) -> None:
@@ -712,6 +742,7 @@ class Scene:
                 base.has_top = True
             self.presents.append(p)
             self.toast("+1 present")
+            self._emit("present", x=(c0 + w / 2) / self.C)
             return True
         return False
 
@@ -753,6 +784,7 @@ class Scene:
             p.x += (p.col - p.x) * min(1.0, 8 * dt)
             if p.y >= p.row:
                 p.y, p.x, p.landed_at = float(p.row), float(p.col), t
+                self._emit("land", x=(p.col + p.w / 2) / self.C, w=p.w)
                 for dc in range(p.w):
                     if 0 <= p.row < self.R and 0 <= p.col + dc < self.C:
                         self.present_cap[p.row, p.col + dc] = True
@@ -786,6 +818,7 @@ class Scene:
             x0 = (rng.uniform(0.1, 0.5) if right else rng.uniform(0.5, 0.9)) * self.C
             self.meteor = Meteor(x0, rng.uniform(0, self.R * 0.2), 70 if right else -70, 22, t,
                                  rng.uniform(0.6, 0.9))
+            self._emit("meteor", right=right)
             self.next_meteor = t + rng.uniform(8, 20)
         if self.meteor is not None:
             m = self.meteor
@@ -815,8 +848,9 @@ class Scene:
                 self.build = min(self.build_target, self.build + self.BUILD_RATE * dt)
             if self.committed:
                 self.night = min(1.0, self.night + dt / 4.0)
-            for thr, row, w1 in self.tier_events:          # tiers lock in, bottom first
+            for i, (thr, row, w1) in enumerate(self.tier_events):   # tiers lock in, bottom first
                 if prev < thr <= self.build:
+                    self._emit("tier", i=i, n=len(self.tier_events))
                     self.hem_flashes.append((row, w1, t))
                     for k in range(int(w1 * 0.6)):
                         x = self.cx + self.rng.uniform(-w1, w1)
@@ -825,6 +859,7 @@ class Scene:
                                                        self.rng.choice([MINT, WHITE, GOLD])))
             if prev < 1.0 <= self.build:                   # the tree is complete
                 self.built_at = t
+                self._emit("built")
                 self._burst(self.cx, self.top, 28, (8, 28), (0.6, 1.4), [MINT, GOLD])
                 self.toast("* keep twirling to light it up *")
         self.hem_flashes = [h for h in self.hem_flashes if t - h[2] < 0.6]
@@ -836,6 +871,7 @@ class Scene:
             if before < 1.0 <= self.progress:
                 self.sweep_t = t
                 self.toast("* fully lit! *")
+                self._emit("lit")
         self._flight()
 
     def _flight(self) -> None:

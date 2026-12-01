@@ -52,11 +52,28 @@ Effects build up and stay until you reset.
 - Presents squash and bounce when they land, and their bows wiggle now and then.
 - Snowflakes tumble in three layers of depth, drift with the wind and puff up when they land.
 
+## Sound
+
+Every gesture and animation has its own sound, synthesized when the app starts (no audio files):
+
+- Winding up the twirl: rising glockenspiel notes. The tree then swirls in on a whoosh that
+  circles between your speakers, sparkling more as it forms.
+- Each tier locking in chimes a step higher, and the finished tree lands on a church-bell
+  chord with sleigh bells and a soft boom.
+- Each bulb plays a music-box note, high at the top of the tree and low at the bottom, so the
+  lights cascade as a falling melody. Ornaments go *ting*, and a full tree gets a rising run.
+- Clap: a pop, a fizz and a cascade of bells. Presents swoosh down and land with a thud and a
+  jingle, panned to where they land.
+- Snow starts with a wind chime over a soft wind that follows the snowfall. A shooting star
+  glides across the speakers, and the reset whooshes everything away.
+
+It uses `sounddevice`. Without it, or without an audio output, the app runs silently.
+
 ## Keys
 
 Keys work with either window focused. Closing either window quits.
 
-`q`/`Esc` quit · `r` reset · `s` save both windows to `screenshots/`
+`q`/`Esc` quit · `r` reset · `m` sound on/off · `s` save both windows to `screenshots/`
 
 Without gestures: `l` twirl +25% (the first press grows the tree, later ones add lights) · `x` star · `p` present · `n` snow on/off
 
@@ -67,10 +84,12 @@ Options:
 - `--scene-size W H`: size of the ASCII window in pixels (default `1600 900`)
 - `--cell W H`: character cell size in pixels; smaller means more detail (default `8 14`, a 200×64 grid)
 - `--font PATH`: use a different monospace `.ttf`/`.ttc` font
+- `--mute`: start with the sound off; `--volume V`: sound volume from 0 to 1 (default `0.8`)
 
 ## Files
 
 - `webcam_draw.py`: camera, hand tracking, the two windows and the main loop
 - `gestures.py`: hand poses plus twirl, clap, motion and hold detection
 - `xmas_scene.py`: the scenery, tree, lights, ornaments, star, presents, snow and their animations
+- `sfx.py`: the synthesized sound effects and the audio mixer
 - `ascii_render.py`: the font glyph atlas, grid rendering, free-moving glyph sprites, the glow and the tree sway

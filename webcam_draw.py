@@ -16,6 +16,7 @@ Keys
   q / Esc   quit
   r         reset
   s         save a screenshot to ./screenshots/
+  m         sound on/off
   l x p n   twirl +25% (grows the tree, then lights) / star / present / snow on-off
 """
 
@@ -33,6 +34,7 @@ from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
 
 from ascii_render import GlyphAtlas, Grid, apply_sway, compose
+from sfx import Sfx
 from gestures import ClapDetector, Hand, HoldTimer, MotionMeter, TwirlDetector, hands_from_result
 from xmas_scene import GOLD, SNOW, Scene, rgb, scale
 
@@ -60,7 +62,7 @@ HAND_CONNECTIONS = (
 )
 SCENE_WINDOW = "ASCII Christmas"
 WEBCAM_WINDOW = "Webcam"
-HELP = "twirl finger: grow tree, then lights   clap: star   wave: presents   open palm: snow   fist: reset   |   [r]eset [s]ave [q]uit"
+HELP = "twirl finger: grow tree, then lights   clap: star   wave: presents   open palm: snow   fist: reset   |   [r]eset [m]ute [s]ave [q]uit"
 
 
 def ensure_model() -> Path:
@@ -145,6 +147,8 @@ def main() -> None:
     parser.add_argument("--cell", type=int, nargs=2, default=(8, 14), metavar=("W", "H"),
                         help="character cell size in pixels; smaller = more detail (default 8 14)")
     parser.add_argument("--font", help="path to a monospace .ttf/.ttc font (default: Menlo / SF Mono / DejaVu)")
+    parser.add_argument("--mute", action="store_true", help="start with sound off")
+    parser.add_argument("--volume", type=float, default=0.8, help="sound volume 0..1 (default 0.8)")
     args = parser.parse_args()
 
     options = vision.HandLandmarkerOptions(
@@ -174,6 +178,9 @@ def main() -> None:
     atlas = GlyphAtlas(cw, ch, args.font)
     print(f"Scene: {cols}x{rows} characters, font: {atlas.font_name}")
     scene = Scene(rows, cols)
+    sfx = Sfx(volume=args.volume)
+    if args.mute:
+        sfx.toggle_mute()
     grid = Grid(rows, cols)
 
     twirls: dict[str, TwirlDetector] = {}
@@ -228,6 +235,9 @@ def main() -> None:
             scene.dismantle()
 
         scene.update(now)
+        for name, kw in scene.drain_events():
+            sfx.handle(name, kw)
+        sfx.set_wind(scene.snow_level)
         scene.draw(grid)
         draw_hands(grid, hands, twirls, sx, sy)
         draw_status(grid, scene, hands, fist_hold.remaining(now), motion.level)
@@ -250,6 +260,8 @@ def main() -> None:
             scene.spawn_present(scene.rng.uniform(0, cols))
         elif key == ord("n"):
             scene.toggle_snow()
+        elif key == ord("m"):
+            scene.toast("sound off" if sfx.toggle_mute() else "sound on")
         elif key == ord("s"):
             SAVE_DIR.mkdir(exist_ok=True)
             stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -262,6 +274,7 @@ def main() -> None:
 
     cap.release()
     landmarker.close()
+    sfx.close()
     cv2.destroyAllWindows()
 
 

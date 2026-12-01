@@ -69,11 +69,14 @@ class Grid:
                 self.put(r, c + i, ch, color, glow, bold)
 
     def blit(self, mask: np.ndarray, chars: np.ndarray, colors: np.ndarray,
-             bold: np.ndarray | None = None) -> None:
+             bold: np.ndarray | None = None, bg: np.ndarray | None = None) -> None:
         """Copy a whole pre-built layer (static scenery, the tree) in one go."""
         self.chars[mask] = chars[mask]
         self.colors[mask] = colors[mask]
         self.bold[mask] = bold[mask] if bold is not None else False
+        if bg is not None:
+            self.bg[mask] = bg[mask]
+            self.has_bg = True
         self.occupied |= mask
 
 

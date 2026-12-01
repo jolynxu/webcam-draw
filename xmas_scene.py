@@ -45,6 +45,16 @@ def _gidx(chars: str) -> np.ndarray:
     return np.array([ord(ch) - FIRST for ch in chars], np.intp)
 
 
+def _needle(r: int, c: int, u: float) -> str:
+    """The needle character at a foliage cell: rows of strokes drooping outward (/ on the
+    left, \\ on the right, ^ down the middle) alternating with rows of sparse tufts, so the
+    tree reads as layered branches rather than scribbles; the green body shows between."""
+    side = "^" if abs(u) < 0.12 else ("/" if u < 0 else "\\")
+    if r % 2 == 0:
+        return side if c % 2 == 0 else (" " if abs(u) > 0.12 else "^")
+    return "^" if (c + r // 2) % 3 == 0 else " "
+
+
 def _line_glyph(deg: float) -> str:
     """The ASCII character closest to a line at `deg` degrees (screen coords, y down)."""
     d = deg % 180
@@ -93,9 +103,6 @@ PINE_MID = rgb(36, 82, 78)
 MINT = rgb(150, 255, 200)
 SPARK_COLORS = np.array([MINT, GOLD, WHITE, rgb(190, 255, 120)], np.float32)
 
-LEFT_NEEDLES = "////^^'"
-RIGHT_NEEDLES = "\\\\\\\\^^'"
-CENTER_NEEDLES = "^^^^|"
 
 PRESENT_STYLES = [  # box, ribbon, wrapping-paper pattern
     (rgb(214, 40, 52), rgb(255, 206, 72), "stripes"),
@@ -338,15 +345,19 @@ class Scene:
         R, C, H, cx, top = self.R, self.C, self.H, self.cx, self.top
         rng = random.Random(self.seed)
         chars, colors, mask = self._layer()
+        bgs = np.zeros((R, C, 3), np.float32)        # the solid body behind the needles
+        bold = np.zeros((R, C), bool)
         self.cap_mask = np.zeros((R, C), bool)       # where snow can settle
         self.interior = np.zeros((R, C), bool)       # where ornaments can hang
         self.hw = np.full(R, -1, int)                # silhouette half-width per row
 
-        def put(r, c, ch, color, cap=False, inner=False):
+        def put(r, c, ch, color, cap=False, inner=False, bg=None, b=False):
             if 0 <= r < R and 0 <= c < C:
                 chars[r, c] = ord(ch) - FIRST
                 colors[r, c] = color
                 mask[r, c] = True
+                bgs[r, c] = bg if bg is not None else (0, 0, 0)
+                bold[r, c] = b
                 self.cap_mask[r, c] = cap
                 self.interior[r, c] = inner
 
@@ -356,6 +367,12 @@ class Scene:
         spans = [(top + round(a * (H - 1)), top + round(b * (H - 1)), w0 * H, w1 * H)
                  for a, b, w0, w1 in tiers]
         self.spans = spans
+
+        def body(idx: float) -> tuple:
+            """Background green for a shade level 0 (deep shadow) .. 5 (sunlit)."""
+            i = max(0.0, min(5.0, idx))
+            lo, k = int(i), i - int(i)
+            return scale(mix(GREENS[lo], GREENS[min(5, lo + 1)], k), 0.34)
 
         for ti in reversed(range(len(spans))):          # bottom tier first; upper tiers overhang
             r0, r1, w0, w1 = spans[ti]
@@ -367,43 +384,47 @@ class Scene:
                 left, right = int(round(cx - hw)), int(round(cx + hw))
                 if hem:
                     left, right = left - 1, right + 1
-                elif r > top + 2:                         # ragged, organic edges
-                    left -= rng.choice((-1, 0, 0, 0, 1))
-                    right += rng.choice((-1, 0, 0, 0, 1))
+                elif r > top + 2:                         # gently uneven edges
+                    left -= rng.choice((-1, 0, 0, 0, 0, 1))
+                    right += rng.choice((-1, 0, 0, 0, 0, 1))
                 self.hw[r] = max(self.hw[r], max(cx - left, right - cx))
                 for c in range(left, right + 1):
-                    if left == right:
-                        put(r, c, "^", GREENS[5], cap=True)
-                        continue
                     u = (c - cx) / max(1.0, hw)
-                    if c == left:
-                        put(r, c, "/", GREENS[4], cap=True)
+                    # Light from the upper left; darker toward the edges and the bottom of
+                    # each tier's inside, and in the shadow under the tier above.
+                    sh = 3.3 - 1.4 * u + 0.8 * f - 0.8 * abs(u) ** 3
+                    if above_hem is not None and 0 < r - above_hem <= 3:
+                        sh -= 1.8 / (r - above_hem)
+                    sh += (_hash01(r, c, 7) - 0.5) * 0.5
+                    glyph_col = scale(GREENS[max(0, min(5, int(round(sh + 0.9))))], 1.05)
+                    if left == right:
+                        put(r, c, "^", GREENS[5], cap=True, bg=body(4), b=True)
+                    elif c == left:
+                        put(r, c, "/", GREENS[4], cap=True, bg=scale(body(sh), 0.55), b=True)
                     elif c == right:
-                        put(r, c, "\\", GREENS[2], cap=True)
-                    elif hem:
-                        k = (c - left) % 3                # drooping branch tips: \_/\_/
-                        put(r, c, "\\_/"[k], GREENS[3 if u < 0.1 else 2], cap=True)
-                        if k == 1 and rng.random() < 0.3:
-                            put(r + 1, c, "'", GREENS[2])
+                        put(r, c, "\\", GREENS[2], cap=True, bg=scale(body(sh), 0.55), b=True)
+                    elif hem:                             # drooping branch tips: \_/\_/
+                        k = (c - left) % 3
+                        put(r, c, "\\_/"[k], scale(GREENS[3 if u < 0.1 else 2], 1.1), cap=True,
+                            bg=scale(body(sh - 0.5), 0.75), b=True)
+                        if k == 1 and _hash01(r, c, 3) < 0.35 and r + 1 < R:
+                            under = scale(bgs[r + 1, c], 0.8) if mask[r + 1, c] else None
+                            put(r + 1, c, "'", GREENS[2], b=True, bg=under)
                     else:
-                        s = 3.2 - 1.5 * u + 0.9 * f - 0.7 * abs(u) ** 4 + rng.uniform(-0.8, 0.8)
-                        if above_hem is not None and 0 < r - above_hem <= 3:
-                            s -= 2.0 / (r - above_hem)      # shadow under the tier above
-                        idx = max(0, min(5, int(s)))
-                        pool = CENTER_NEEDLES if abs(u) < 0.15 else (LEFT_NEEDLES if u < 0 else RIGHT_NEEDLES)
-                        col = scale(GREENS[idx], rng.uniform(0.9, 1.08))
-                        put(r, c, rng.choice(pool), col, inner=abs(u) < 0.82)
+                        ch = _needle(r, c, u)
+                        put(r, c, ch, glyph_col, inner=abs(u) < 0.82, bg=body(sh), b=True)
 
         # Trunk with wood grain.
         self.tw = tw = max(2, round(H * 0.06))
         for r in range(self.fb + 1, self.ground - 2):
             for c in range(cx - tw, cx + tw + 1):
+                bark_bg = scale(BARK[1], 0.45 - 0.12 * (c - cx) / tw)
                 if c == cx - tw:
-                    put(r, c, "|", BARK[2])
+                    put(r, c, "|", BARK[2], bg=bark_bg, b=True)
                 elif c == cx + tw:
-                    put(r, c, "|", BARK[0])
+                    put(r, c, "|", BARK[0], bg=bark_bg, b=True)
                 else:
-                    put(r, c, "|" if (c - cx) % 2 == 0 else ":", BARK[1])
+                    put(r, c, "|" if (c - cx) % 2 == 0 else ":", BARK[2], bg=bark_bg)
 
         # Wooden tub with a metal band.
         th = tw + 5
@@ -411,16 +432,21 @@ class Scene:
         g = self.ground
         for c in range(cx - th - 1, cx + th + 2):
             edge = c in (cx - th - 1, cx + th + 1)
-            put(g - 2, c, "[" if c == cx - th - 1 else ("]" if edge else "="), METAL if edge else WOOD[2], cap=True)
+            put(g - 2, c, "[" if c == cx - th - 1 else ("]" if edge else "="), METAL if edge else WOOD[2],
+                cap=True, bg=scale(WOOD[2], 0.45), b=True)
         for c in range(cx - th, cx + th + 1):
             slat = (c - cx) % 3 == 0
-            put(g - 1, c, "|" if slat else ":", WOOD[0] if slat else WOOD[1])
+            shade = 0.5 - 0.2 * (c - cx) / th
+            put(g - 1, c, "|" if slat else ":", WOOD[0] if slat else WOOD[2], bg=scale(WOOD[1], shade), b=slat)
         for c in range(cx - th + 1, cx + th):
-            put(g, c, "=", METAL)
-        put(g, cx - th, "\\", WOOD[0])
-        put(g, cx + th, "/", WOOD[0])
+            put(g, c, "=", METAL, bg=scale(METAL, 0.3), b=True)
+        put(g, cx - th, "\\", WOOD[0], bg=scale(WOOD[1], 0.25))
+        put(g, cx + th, "/", WOOD[0], bg=scale(WOOD[1], 0.2))
 
         self.tree = (chars, colors, mask)
+        self.tree_bg, self.tree_bold = bgs, bold
+        rr, cc = np.mgrid[0:R, 0:C].astype(np.float32)
+        self.tree_wave = (cc * 0.09 - rr * 0.05)[..., None]    # phase of the wind shimmer
 
     def _helix(self, phase: float, turns: float, u0: float = 0.06, u1: float = 0.97):
         """Front-facing cells of a spiral wrapped around the tree, top to bottom."""
@@ -538,6 +564,7 @@ class Scene:
             "lift": 0.16 * H + 0.10 * H * j[2],
             "turns": (1.25 + 0.15 * j[3]) * 2 * math.pi,
             "spark": SPARK_COLORS[(j[4] * len(SPARK_COLORS)).astype(int)],
+            "bg": self.tree_bg[rr, cc],
             "phase": (j[4] * 997).astype(int),
         }
         # A tier "locks in" when its last character lands: its hem flashes and puffs.
@@ -1091,8 +1118,11 @@ class Scene:
             lit = 1.0 + 0.25 * self.progress
             if self.built_at is not None and not self.dismantling:
                 lit += 0.6 * math.exp(-4.0 * (t - self.built_at))
-            tinted = np.minimum(colors * lit, 255) * (1 - cap) + np.array(SNOW, np.float32) * cap
-            grid.blit(on, chars, tinted)
+            # A soft gust of light ripples across the needles now and then.
+            shimmer = 1.0 + 0.07 * np.sin(t * 1.3 - self.tree_wave) * (0.5 + 0.5 * math.sin(t * 0.31))
+            tinted = np.minimum(colors * lit * shimmer, 255) * (1 - cap) + np.array(SNOW, np.float32) * cap
+            body = self.tree_bg * lit * shimmer * (1 - cap) + np.array(scale(SNOW, 0.55), np.float32) * cap
+            grid.blit(on, chars, tinted, self.tree_bold, body)
             if not self.dismantling:
                 # A white flash ripples up the tree as characters land.
                 f = self.fl
@@ -1115,6 +1145,7 @@ class Scene:
 
         # --- lights, tinsel, ornaments (only on parts of the tree that are there)
         prev, cur, fade = self.light_mode()
+        spill = np.zeros((R, C, 3), np.float32) if self.progress > 0 else None
         for it in self.items:
             if it.shown_at is None or not on[it.r, it.c]:
                 continue
@@ -1122,7 +1153,7 @@ class Scene:
             if it.kind == "tinsel":
                 hi = max(0.0, math.cos(it.u * 60 - t * 3)) ** 6
                 col = mix(scale(it.color, 0.65 + 0.35 * hi), WHITE, 0.4 * hi)
-                grid.put(it.r, it.c, it.ch, col, 0.08 + 0.35 * hi + flash, bold=hi > 0.7)
+                grid.put(it.r, it.c, it.ch, col, 0.08 + 0.35 * hi + flash, bold=True)
             elif it.kind == "wire":
                 grid.put(it.r, it.c, ".", it.color)
             elif it.kind == "bulb":
@@ -1131,19 +1162,24 @@ class Scene:
                 b, col = b0 + (b1 - b0) * fade, mix(c0, c1, fade)
                 b = min(1.0, b + 0.8 * self.star_flash())       # a clap flares every light
                 col = mix(scale(col, 0.45 + 0.55 * b), WHITE, 0.6 * flash)
-                age = t - it.shown_at
-                ch = "*" if b > 0.93 else "o"
-                if age < 0.3:                             # pop: . -> O -> * -> settle
-                    ch = "." if age < 0.07 else ("O" if age < 0.17 else "*")
-                grid.put(it.r, it.c, ch, col, 0.3 + 0.7 * b + 0.7 * flash, bold=b > 0.5 or age < 0.3)
-            else:  # fairy sparkle
-                b = 0.5 + 0.5 * math.sin(t * it.speed + it.phase)
-                if b > 0.35:
-                    grid.put(it.r, it.c, "+" if b > 0.9 else ".", scale(it.color, b), 0.35 * b)
+                grow = min(1.0, (t - it.shown_at) / 0.25)         # fades up as it's lit
+                grow = grow * grow * (3 - 2 * grow)
+                grid.put(it.r, it.c, "o", scale(col, 0.3 + 0.7 * grow),
+                         (0.3 + 0.7 * b) * grow + 0.7 * flash, bold=True)
+                if spill is not None:                     # its light falls on the branches
+                    spill[it.r, it.c] += np.array(col, np.float32) * (0.35 + 0.65 * b) * grow
+            else:  # fairy sparkle, fading smoothly in and out
+                b = max(0.0, math.sin(t * it.speed * 0.5 + it.phase)) ** 2
+                if b > 0.03:
+                    grid.put(it.r, it.c, "+", scale(it.color, b), 0.35 * b, bold=True)
 
         for o in self.ornaments:
             if o.shown_at is not None and on[o.r, o.c]:
                 self._draw_ornament(grid, o, t)
+
+        if spill is not None and spill.any():            # coloured light pooling on the needles
+            halo = cv2.GaussianBlur(spill, (0, 0), sigmaX=1.6, sigmaY=0.9)
+            grid.bg[on] += halo[on] * 0.55
 
         # --- presents, snow, star
         for p in self.presents:
@@ -1276,7 +1312,8 @@ class Scene:
         glow = spark * ((1 - k) * 0.16) * a
         sparkle = _gidx(".+*+")[(f["phase"][sel] + int(t * 14)) % 4] + N_GLYPHS
         idx = np.where(s < 0.55, sparkle, f["glyph"][sel])
-        add(x, y, idx, col, glow)
+        settle = np.clip((s - 0.82) / 0.18, 0, 1)            # its green body fades in as it lands
+        add(x, y, idx, col, glow, f["bg"][sel] * (settle * settle * alpha)[:, None])
 
         for n, d in enumerate((0.035, 0.07, 0.105)):          # motion-blur trail
             st = np.clip(s - back * d, 0, 1)
@@ -1362,20 +1399,20 @@ class Scene:
         if age < 0.14:
             grid.put(o.r - 1, o.c, "o", mix(o.color, WHITE, 0.6), 1.0, bold=True)
             return
-        glint = ((t + o.phase) % o.period) < 0.18
+        gph = ((t + o.phase) % o.period) / 0.35                    # a smooth glint, not a blink
+        glint = math.sin(math.pi * gph) ** 2 if gph < 1 else 0.0
         if o.kind == "bauble":
             swing = math.sin(t * 1.3 + o.phase) if age > 0.8 else math.sin(age * 22)
             hook = "/" if swing > 0.6 else ("\\" if swing < -0.6 else "'")
             grid.put(o.r - 1, o.c, hook, scale(GOLD_DIM, 0.9))
             grid.put(o.r, o.c - 1, "(", scale(o.color, 0.55))
             grid.put(o.r, o.c + 1, ")", scale(o.color, 0.55))
-            ball = mix(o.color, WHITE, 0.7) if glint else o.color
-            grid.put(o.r, o.c, "*" if glint else "O", ball, 0.15 + (0.9 if glint else 0) + flash, bold=True)
+            grid.put(o.r, o.c, "O", mix(o.color, WHITE, 0.7 * glint), 0.15 + 0.9 * glint + flash, bold=True)
         elif o.kind == "small":
-            grid.put(o.r, o.c, "o", mix(o.color, WHITE, 0.6) if glint else o.color, 0.12 + flash, bold=True)
+            grid.put(o.r, o.c, "o", mix(o.color, WHITE, 0.6 * glint), 0.12 + 0.5 * glint + flash, bold=True)
         elif o.kind == "cane":
-            stripe = int(t * 1.5 + o.phase) % 2 == 0
-            grid.put(o.r, o.c, "J", RED if stripe else WHITE, 0.08 + flash, bold=True)
+            stripe = 0.5 + 0.5 * math.sin(t * 2.4 + o.phase)
+            grid.put(o.r, o.c, "J", mix(RED, WHITE, stripe), 0.08 + flash, bold=True)
         elif o.kind == "bow":
             grid.put(o.r, o.c - 1, ">", o.color, 0.05 + flash, bold=True)
             grid.put(o.r, o.c, "o", scale(o.color, 0.7), 0.05 + flash)

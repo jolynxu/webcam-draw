@@ -47,10 +47,15 @@ Effects build up and stay until you reset.
   little wobble.
 - The lights follow from the top down: each bulb pops with a few sparks, and ornaments drop onto
   their branches just behind them. When it's fully lit, a sparkle sweeps back up the string.
+- The tree is a solid, shaded fir: bold ASCII needles (rows of `/` `\` strokes drooping outward
+  and `^` tufts) over a filled green body, lit from the upper left, darker under each tier.
+  Its lights cast soft coloured light onto the branches around them, and a gentle shimmer of
+  light ripples across the needles.
 - The tree sways gently, more in the wind while it's snowing.
 - Once lit, the lights cycle every ~12 s between twinkle, chase, alternate and a rainbow wave.
 - While you twirl, a spark races along the light string to each newly lit bulb.
-- Tinsel shimmers, baubles swing and glint, and candy canes flash.
+- Everything fades smoothly rather than blinking: bulbs glow up as they're lit, tinsel shimmers,
+  baubles swing and glint, candy-cane stripes cycle, and fairy sparkles fade in and out.
 - The star is a solid, beveled 3D star whose facets catch a slowly moving light. It pops in with
   an elastic bounce while spinning into place, then breathes and wobbles gently. A sheen sweeps
   across it, glints flare on its tips, sparkles orbit it on a tilted ring, rays of light turn

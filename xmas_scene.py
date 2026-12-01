@@ -18,6 +18,7 @@ import math
 import random
 from dataclasses import dataclass, field
 
+import cv2
 import numpy as np
 
 from ascii_render import FIRST, N_GLYPHS, Grid, Sprites
@@ -42,6 +43,18 @@ def _smootherstep(x):
 
 def _gidx(chars: str) -> np.ndarray:
     return np.array([ord(ch) - FIRST for ch in chars], np.intp)
+
+
+def _line_glyph(deg: float) -> str:
+    """The ASCII character closest to a line at `deg` degrees (screen coords, y down)."""
+    d = deg % 180
+    if d < 22.5 or d >= 157.5:
+        return "-"
+    if d < 67.5:
+        return "\\"
+    if d < 112.5:
+        return "|"
+    return "/"
 
 
 def _hash01(*xs: int) -> float:
@@ -97,31 +110,11 @@ PRESENT_STYLES = [  # box, ribbon, wrapping-paper pattern
 PRESENT_SIZES = [(9, 3, 1), (11, 3, 1), (11, 4, 2), (13, 4, 2), (15, 5, 2), (7, 4, 1), (17, 2, 2), (9, 5, 1)]
 BOW_FRAMES = ["(\\o/)", "<\\o/>"]
 
-STAR_SMALL = [
-    "\\|/",
-    "-*-",
-    "/|\\",
-]
-STAR_MED = [
-    "     A     ",
-    "    /#\\    ",
-    "___/###\\___",
-    "`.#######.'",
-    "  /##.##\\  ",
-    " /.'   '.\\ ",
-]
-STAR_BIG = [
-    "          A          ",
-    "         /#\\         ",
-    "        /###\\        ",
-    ".______/#####\\______.",
-    " `-.#############.-' ",
-    "    `.#########.'    ",
-    "    /#####^#####\\    ",
-    "   /####/   \\####\\   ",
-    "  /###.'     '.###\\  ",
-    " /#.'           '.#\\ ",
-]
+# The star is a beveled five-pointed star, rasterised each frame: facet colours from a
+# deep amber (facing away from the light) through gold to pale gold (facing it).
+STAR_DARK = rgb(150, 72, 8)
+STAR_MID = rgb(255, 178, 40)
+STAR_LIGHT = rgb(255, 244, 190)
 
 MOON_ART = [
     "     .-'''-.",
@@ -176,7 +169,9 @@ class Present:
     y: float
     phase: float
     vy: float = 0.0
-    landed_at: float | None = None
+    vx: float = 0.0
+    landed_at: float | None = None    # first touchdown
+    resting: bool = False             # done bouncing (it may still ride a moving base)
     base: "Present | None" = None
     has_top: bool = False
     cells: list = field(default_factory=list)
@@ -220,6 +215,8 @@ class Scene:
     MAX_PRESENTS = 16
     MAX_FLAKES = 650
     MAX_DRIFT = 3.0
+    GRAVITY = 70.0         # rows / s^2 for falling presents
+    BOUNCE = 0.34          # fraction of speed kept on each bounce
     MODE_PERIOD = 12.0
     MODES = ("twinkle", "chase", "alternate", "wave")
     COMMIT = 0.13          # twirl progress (~half a circle) that sets the tree growing
@@ -580,6 +577,12 @@ class Scene:
         self.sweep_t: float | None = None
         self.hem_flashes: list[tuple[int, float, float]] = []
         self.star_t: float | None = None
+        self.star_spin_t = -10.0          # a re-clap flips the star round once
+        self.star_ring_t = -10.0
+        self.star_twinkles: list[tuple[float, int]] = []
+        self.next_twinkle = 0.0
+        self.next_dust = 0.0
+        self._star = None                 # this frame's star geometry, shared with sprites()
         self.presents: list[Present] = []
         self.particles: list[Particle] = []
         self.flakes: list[Flake] = []
@@ -702,8 +705,13 @@ class Scene:
             self._need_tree()
             return False
         first = self.star_t is None
-        self.star_t = self.now
-        self._burst(self.cx, self.star_center[0], 80, (6, 24), (0.7, 1.6), [GOLD, STAR_CORE, WHITE])
+        if first:
+            self.star_t = self.now
+        else:
+            self.star_spin_t = self.now
+        self.star_ring_t = self.now
+        self._burst(self.cx, self.star_center[0], 80 if first else 45, (6, 24), (0.7, 1.6),
+                    [GOLD, STAR_CORE, WHITE])
         self.toast("* STAR! *" if first else "* sparkle! *")
         self._emit("star", first=first)
         return True
@@ -738,17 +746,22 @@ class Scene:
             if spot is None:
                 continue
             row, c0, base = spot
-            # It pops into being just above where you snapped, then drops onto its spot.
+            # It pops into being where you snapped, hops up a little, then follows a
+            # ballistic arc that lands exactly on its spot.
             start_x = float(min(max(col - w / 2, 0), self.C - w))
             start_y = float(max(-h, row - 13 - self.rng.uniform(0, 3)))
+            vy0 = -self.rng.uniform(8, 12)
+            g = self.GRAVITY
+            fall = (-vy0 + math.sqrt(vy0 * vy0 + 2 * g * max(1.0, row - start_y))) / g
             style = self.rng.choice(PRESENT_STYLES)
-            p = Present(w, h, row, c0, style, start_x, start_y, self.rng.uniform(0, 4), vy=4.0,
-                        base=base, depth=depth)
+            p = Present(w, h, row, c0, style, start_x, start_y, self.rng.uniform(0, 4), vy=vy0,
+                        vx=(c0 - start_x) / fall, base=base, depth=depth)
             p.cells, p.bow_c = _present_cells(fw, body, depth, style)
             p.sprite = (np.array([c[0] for c in p.cells], np.float32),
                         np.array([c[1] for c in p.cells], np.float32),
                         np.array([ord(c[2]) - FIRST + (N_GLYPHS if c[4] else 0) for c in p.cells], np.intp),
-                        np.array([c[3] for c in p.cells], np.float32))
+                        np.array([c[3] for c in p.cells], np.float32),
+                        np.array([c[5] or (0, 0, 0) for c in p.cells], np.float32))
             if base is not None:
                 base.has_top = True
             self.presents.append(p)
@@ -789,28 +802,8 @@ class Scene:
         dt = min(0.1, max(0.0, t - self.now)) if self.now else 0.0
         self.now = t
 
-        for p in self.presents:
-            if p.landed_at is not None:
-                continue
-            p.vy += 60 * dt
-            p.y += p.vy * dt
-            p.x += (p.col - p.x) * min(1.0, 7 * dt)
-            if self.rng.random() < 0.7:                       # a trail of glitter
-                self.particles.append(Particle(p.x + self.rng.uniform(0, p.w), p.y + self.rng.uniform(0, 1),
-                                               self.rng.uniform(-2, 2), -self.rng.uniform(1, 4), 0.5, 0.5,
-                                               self.rng.choice([p.style[1], GOLD, WHITE])))
-            if p.y >= p.row:
-                p.y, p.x, p.landed_at = float(p.row), float(p.col), t
-                self._emit("land", x=(p.col + p.w / 2) / self.C, w=p.w)
-                bottom = p.row + p.h - 1
-                for side in (-1, 1):                          # snow puffs out from under it
-                    for _ in range(5):
-                        x = p.col + (0 if side < 0 else p.w - 1)
-                        self.particles.append(Particle(x, bottom, side * self.rng.uniform(4, 12),
-                                                       -self.rng.uniform(1, 5), 0.4, 0.4, SNOW))
-                for dr, dc, *_ in p.cells:                    # snow can settle on the lid
-                    if dr <= p.depth and 0 <= p.row + dr < self.R and 0 <= p.col + dc < self.C:
-                        self.present_cap[p.row + dr, p.col + dc] = True
+        for p in self.presents:                               # in order: bases before what's on them
+            self._present_physics(p, t, dt)
 
         alive = []
         for q in self.particles:
@@ -851,6 +844,17 @@ class Scene:
                 self.meteor = None
 
         self.puffs = [p for p in self.puffs if t - p[2] < 0.3]
+        if self.star_t is not None:
+            if t >= self.next_twinkle:                    # a glint flares on one of the tips
+                self.star_twinkles.append((t, self.rng.randrange(5)))
+                self.next_twinkle = t + self.rng.uniform(0.35, 1.1)
+            self.star_twinkles = [w for w in self.star_twinkles if t - w[0] < 0.5]
+            if t >= self.next_dust:                       # magic dust drifting down from it
+                self.next_dust = t + self.rng.uniform(0.08, 0.2)
+                sr, sc = self.star_center
+                self.particles.append(Particle(sc + self.rng.uniform(-6, 6), sr + self.rng.uniform(0, 3),
+                                               self.rng.uniform(-3, 3), self.rng.uniform(1, 4), 1.4, 1.4,
+                                               self.rng.choice([GOLD, STAR_LIGHT, WHITE])))
         self._update_snow(dt)
 
     def _update_build(self, dt: float) -> None:
@@ -904,6 +908,53 @@ class Scene:
         self.landed = self.fs >= 1.0
         self.landed2d = np.zeros((self.R, self.C), bool)
         self.landed2d[f["r"][self.landed], f["c"][self.landed]] = True
+
+    def _present_physics(self, p: Present, t: float, dt: float) -> None:
+        """Gravity, a ballistic arc onto its spot, bounces that die away, and landing on
+        whatever is below it right now: the ground, or the (possibly still moving) present
+        it stacks on, which it then rides."""
+        floor = float(p.row) if p.base is None else p.base.y + p.base.depth - p.h
+        if p.resting:
+            p.y = floor                                       # ride the base if it moves
+            return
+        p.vy += self.GRAVITY * dt
+        p.x += p.vx * dt
+        p.y += p.vy * dt
+        if p.landed_at is None and self.rng.random() < 0.7:  # a trail of glitter
+            self.particles.append(Particle(p.x + self.rng.uniform(0, p.w), p.y + self.rng.uniform(0, 1),
+                                           self.rng.uniform(-2, 2), -self.rng.uniform(1, 4), 0.5, 0.5,
+                                           self.rng.choice([p.style[1], GOLD, WHITE])))
+        if p.landed_at is not None:                           # between bounces: settle on its column
+            p.x += (p.col - p.x) * min(1.0, 10 * dt)
+        if p.y < floor or p.vy <= 0:
+            return
+        p.y = floor
+        if p.landed_at is None:                               # first touchdown
+            p.landed_at = t
+            p.vx = 0.0
+            impact = min(1.0, p.vy / 30)
+            self._emit("land", x=(p.col + p.w / 2) / self.C, w=p.w)
+            bottom = p.y + p.h - 1
+            for side in (-1, 1):                              # snow puffs out from under it
+                for _ in range(3 + int(5 * impact)):
+                    x = p.x + (0 if side < 0 else p.w - 1)
+                    self.particles.append(Particle(x, bottom, side * self.rng.uniform(4, 14) * impact,
+                                                   -self.rng.uniform(1, 6) * impact, 0.45, 0.45, SNOW))
+            for dr, dc, *_ in p.cells:                        # snow can settle on the lid
+                if dr <= p.depth and 0 <= p.row + dr < self.R and 0 <= p.col + dc < self.C:
+                    self.present_cap[p.row + dr, p.col + dc] = True
+        if p.vy > 5.0:
+            p.vy = -p.vy * self.BOUNCE
+        else:
+            p.vy, p.x, p.resting = 0.0, float(p.col), True
+
+    def _settled(self, p: Present) -> bool:
+        """At rest for good (it and everything under it): drawn on the grid from then on."""
+        while p is not None:
+            if not p.resting:
+                return False
+            p = p.base
+        return True
 
     def wind(self) -> float:
         t = self.now
@@ -1078,6 +1129,7 @@ class Scene:
                 b0, c0 = self._bulb(it, prev)
                 b1, c1 = self._bulb(it, cur)
                 b, col = b0 + (b1 - b0) * fade, mix(c0, c1, fade)
+                b = min(1.0, b + 0.8 * self.star_flash())       # a clap flares every light
                 col = mix(scale(col, 0.45 + 0.55 * b), WHITE, 0.6 * flash)
                 age = t - it.shown_at
                 ch = "*" if b > 0.93 else "o"
@@ -1095,7 +1147,7 @@ class Scene:
 
         # --- presents, snow, star
         for p in self.presents:
-            if p.landed_at is not None:
+            if self._settled(p):
                 self._draw_present(grid, p)
 
         for f in self.flakes:
@@ -1128,7 +1180,7 @@ class Scene:
         # Presents in flight are drawn as sprites; blank the cells behind them so they
         # read as solid boxes rather than see-through ones.
         for p in self.presents:
-            if p.landed_at is None and p.sprite:
+            if not self._settled(p) and p.sprite:
                 dr, dc = p.sprite[0], p.sprite[1]
                 cc = np.round(p.x + dc).astype(int)
                 for rr in (np.floor(p.y + dr).astype(int), np.floor(p.y + dr).astype(int) + 1):
@@ -1136,6 +1188,7 @@ class Scene:
                     grid.chars[rr[ok], cc[ok]] = 0
                     grid.colors[rr[ok], cc[ok]] = 0
                     grid.glow[rr[ok], cc[ok]] = 0
+                    grid.bg[rr[ok], cc[ok]] = 0
 
         if self.toast_text and t - self.toast_t < 1.8:
             a = 1.0 - max(0.0, (t - self.toast_t - 1.2) / 0.6)
@@ -1148,22 +1201,25 @@ class Scene:
         t = self.now
         parts: list[tuple] = []        # (x, y, glyph idx, colors (n,3), glow (n,3))
 
-        def add(x, y, idx, col, glow=None):
+        def add(x, y, idx, col, glow=None, bg=None):
             x = np.atleast_1d(np.asarray(x, np.float32))
             n = len(x)
             col = np.broadcast_to(np.asarray(col, np.float32), (n, 3))
             glow = np.zeros((n, 3), np.float32) if glow is None else np.broadcast_to(
                 np.asarray(glow, np.float32), (n, 3))
+            bg = np.zeros((n, 3), np.float32) if bg is None else np.broadcast_to(
+                np.asarray(bg, np.float32), (n, 3))
             parts.append((x, np.broadcast_to(np.asarray(y, np.float32), (n,)),
-                          np.broadcast_to(np.asarray(idx, np.intp), (n,)), col, glow))
+                          np.broadcast_to(np.asarray(idx, np.intp), (n,)), col, glow, bg))
 
         self._flight_sprites(add)
         self._vortex_sprites(add)
         self._path_sprites(add)
-        for p in self.presents:                       # presents in flight glide, not hop
-            if p.landed_at is None and p.sprite:
-                dr, dc, idx, col = p.sprite
-                add(p.x + dc, p.y + dr, idx, col)
+        self._star_sprites(add)
+        for p in self.presents:                       # presents in motion glide, not hop
+            if not self._settled(p) and p.sprite:
+                dr, dc, idx, col, bg = p.sprite
+                add(p.x + dc, p.y + dr, idx, col, None, bg)
 
         for q in self.particles:
             k = q.life / q.max_life
@@ -1183,8 +1239,8 @@ class Scene:
 
         if not parts:
             return None
-        xs, ys, idx, cols, glows = (np.concatenate(z) for z in zip(*parts))
-        return Sprites(xs * cell_w, ys * cell_h, idx, cols, glows)
+        xs, ys, idx, cols, glows, bgs = (np.concatenate(z) for z in zip(*parts))
+        return Sprites(xs * cell_w, ys * cell_h, idx, cols, glows, bgs if bgs.any() else None)
 
     def _flight_sprites(self, add) -> None:
         """The tree characters flying in on the vortex (or back out on reset)."""
@@ -1329,170 +1385,305 @@ class Scene:
 
     def _draw_present(self, grid: Grid, p: Present) -> None:
         t = self.now
-        off, squash, wiggle = 0, False, False
-        if p.landed_at is not None:
-            age = t - p.landed_at
-            squash = age < 0.09
-            off = -1 if 0.09 < age < 0.24 else 0                 # little bounce on landing
-            wiggle = age < 0.7 or ((t + p.phase) % 4.0) < 0.35
+        age = t - (p.landed_at or t)
+        wiggle = age < 1.0 or ((t + p.phase) % 4.0) < 0.35     # the bow shakes after landing
         bow = BOW_FRAMES[int(t * 10) % 2] if wiggle else BOW_FRAMES[0]
-        r0, c0 = int(round(p.y)) + off, int(round(p.x))
+        r0, c0 = int(round(p.y)), int(round(p.x))
         band = p.depth + 1 + (p.h - p.depth - 2) // 2
         # A glint runs along the ribbon every few seconds.
         glint = int(((t + p.phase) % 3.5) * 24) - 2
         warm = 0.92 + 0.08 * math.sin(t * 2.0 + p.phase)       # lit by the tree
-        for dr, dc, ch, col, bold in p.cells:
+        for dr, dc, ch, col, bold, bg in p.cells:
             if dr == 0 and abs(dc - p.bow_c) <= 2:
                 ch = bow[dc - p.bow_c + 2]
-            r = r0 + dr + (1 if squash and dr < p.h - 1 else 0)
+            r = r0 + dr
             c = c0 + dc
             if not (0 <= r < self.R and 0 <= c < self.C):
                 continue
             col = scale(col, warm)
+            bg = scale(bg, warm) if bg is not None else None
             glow = 0.0
             if dr == band and abs(dc - glint) <= 1 and dc < p.w - p.depth:
                 k = 1.0 - abs(dc - glint) * 0.5
                 col, glow = mix(col, WHITE, 0.7 * k), 0.4 * k
+                if bg is not None:
+                    bg = mix(bg, WHITE, 0.3 * k)
             k = self.caps[r, c]
-            if k > 0.2:
+            if k > 0.2:                                   # snow settled on the lid
                 col = mix(col, SNOW, min(0.85, k))
-            grid.put(r, c, ch, col, glow, bold)
+                if bg is not None:
+                    bg = mix(bg, scale(SNOW, 0.8), min(0.85, k))
+            grid.put(r, c, ch, col, glow, bold, bg)
         # An occasional sparkle pops off the bow.
         if ((t + p.phase * 1.7) % 5.0) < 0.2:
             grid.put(r0 - 1, c0 + p.bow_c + (1 if int(p.phase * 10) % 2 else -1), "+", WHITE, 0.8)
 
-    def _draw_star(self, grid: Grid) -> None:
-        if self.star_t is None:
-            return
+    # ================================================================ star
+
+    def star_flash(self) -> float:
+        """1 right after a clap, fading out over about a second."""
+        last = max(self.star_t or -10.0, self.star_spin_t)
+        return math.exp(-3.0 * max(0.0, self.now - last)) if self.star_t is not None else 0.0
+
+    def _star_state(self):
+        """Size, rotation and flip of the star this frame."""
         t = self.now
         age = t - self.star_t
-        if age < 0.1:
-            art = ["*"]
-        elif age < 0.2:
-            art = STAR_SMALL
-        elif age < 0.32:
-            art = STAR_MED
-        else:
-            art = STAR_BIG
-        boost = 1.0 + 1.6 * max(0.0, 1 - age / 0.8)         # overshoot glow on the pop
-        pulse = 1.0 + 0.25 * math.sin(t * 3.0)
-        cy = self.star_center[0]
-        r_start = int(round(cy - (len(art) - 1) / 2))
-        cells = set()
-        for i, line in enumerate(art):
-            c0 = self.cx - len(line) // 2
-            for j, ch in enumerate(line):
-                if ch == " ":
-                    continue
-                r, c = r_start + i, c0 + j
-                cells.add((r, c))
-                body = ch in "#*"
-                if body:   # inner highlight toward the upper left of the core
-                    hl = max(0.0, 1 - (abs(i - len(art) * 0.4) + abs(j - len(line) * 0.42) * 0.5) / 5)
-                    color = mix(STAR_CORE, WHITE, hl)
-                else:
-                    color = GOLD
-                grid.put(r, c, ch, color, (0.16 if body else 0.12) * pulse * boost, bold=body)
+        size = 1.0 - math.exp(-7.0 * age) * math.cos(16.0 * age)        # elastic pop-in
+        size *= 1.0 + 0.025 * math.sin(t * 2.1)                         # breathing
+        rot = -2.5 * math.exp(-5.0 * age)                               # spins into place
+        k = min(1.0, (t - self.star_spin_t) / 0.9)                      # re-clap: one full flip
+        flip = math.cos(2 * math.pi * (k * k * (3 - 2 * k)))
+        flip *= math.cos(0.22 * math.sin(t * 0.7))                      # slow idle wobble
+        light = math.radians(-125 + 25 * math.sin(t * 0.9))              # light drifts: facets shimmer
+        return size, rot, flip, light
 
-        if art is not STAR_BIG:
+    def _draw_star(self, grid: Grid) -> None:
+        """A solid, beveled five-pointed star: ten facets shaded by which way they face,
+        rasterised into the cells' backgrounds, with ASCII edges, ridge lines and twinkles
+        on top."""
+        self._star = None
+        if self.star_t is None or self.now - self.star_t < 0.02:
             return
-        # Rays turning slowly around the star.
-        spin = t * 0.5
-        for k in range(8):
-            a = spin + k * math.pi / 4
-            d = math.degrees(a) % 180
-            ch = "-" if d < 22.5 or d >= 157.5 else ("\\" if d < 67.5 else ("|" if d < 112.5 else "/"))
-            b = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(t * 2.2 + k * 1.3))
-            for n, rad in enumerate((6.6, 7.6, 8.6)):
-                r = int(round(cy + math.sin(a) * rad))
-                c = int(round(self.cx + math.cos(a) * rad * 1.75))
-                if (r, c) in cells or not (0 <= r < self.R and 0 <= c < self.C) or self.tree[2][r, c]:
-                    continue
-                fall = 1 - n / 3.5
-                grid.put(r, c, ch, scale(GOLD, b * fall), 0.6 * b * fall)
-        # Sparkles orbiting the star.
-        for k in range(3):
-            a = t * 1.6 + k * 2 * math.pi / 3
-            r = int(round(cy + math.sin(a) * 5.4))
-            c = int(round(self.cx + math.cos(a) * 5.4 * 1.75 * 1.25))
-            if (r, c) not in cells and 0 <= r < self.R and 0 <= c < self.C and not self.tree[2][r, c]:
-                grid.put(r, c, "+*"[int(t * 6 + k) % 2], WHITE, 0.9, bold=True)
-        # Horizontal lens-flare streak.
-        fl = 0.5 + 0.5 * math.sin(t * 1.7)
-        r = int(round(cy)) - 1
-        if 0 <= r < self.R:
-            for n in range(12, 24):
-                k = (1 - (n - 12) / 12) * fl
-                for c in (self.cx - n, self.cx + n):
-                    if 0 <= c < self.C and (r, c) not in cells:
-                        grid.put(r, c, "-", scale(STAR_CORE, 0.6 * k), 0.4 * k)
+        t = self.now
+        size, rot, flip, light = self._star_state()
+        CW, CH = 8, 14                                    # geometry in pixel-like units
+        sr, scol = self.star_center
+        rows, cols = 21, 39
+        r0, c0 = int(round(sr)) - rows // 2, self.cx - cols // 2
+        cxp, cyp = (scol - c0 + 0.5) * CW, (sr - r0 + 0.5) * CH
+        Ro, Ri = 6.1 * CH * size, 6.1 * CH * size * 0.45
+        S = 4                                             # supersampling
+        ang_o = [-math.pi / 2 + rot + k * 2 * math.pi / 5 for k in range(5)]
+        outer = [(cxp + Ro * math.cos(a) * flip, cyp + Ro * math.sin(a)) for a in ang_o]
+        inner = [(cxp + Ri * math.cos(a + math.pi / 5) * flip, cyp + Ri * math.sin(a + math.pi / 5)) for a in ang_o]
+        L = (math.cos(light), math.sin(light))
+        hi = np.zeros((rows * CH * S // 4, cols * CW * S // 4, 3), np.float32)   # 1 px per 4/S units
+        cov = np.zeros(hi.shape[:2], np.float32)
+        ridge = np.zeros(hi.shape[:2], np.float32)
+        f = S / 4 * 16                                    # fixed-point scale (shift=4)
 
+        def pts(*ps):
+            return np.array([[int(x * f), int(y * f)] for x, y in ps], np.int32)
+
+        dark, mid, light_c = (np.array(c, np.float32) for c in (STAR_DARK, STAR_MID, STAR_LIGHT))
+        for k in range(5):
+            o, i_next, i_prev = outer[k], inner[k], inner[k - 1]
+            for a, b in ((o, i_next), (i_prev, o)):
+                ex, ey = b[0] - a[0], b[1] - a[1]
+                n = math.hypot(ex, ey) or 1.0
+                nx, ny = ey / n, -ex / n                  # facet's outward normal
+                if nx * (a[0] - cxp) + ny * (a[1] - cyp) < 0:
+                    nx, ny = -nx, -ny
+                d = nx * L[0] + ny * L[1]                 # -1 facing away .. 1 facing the light
+                col = dark + (mid - dark) * (d + 1) if d < 0 else mid + (light_c - mid) * d
+                cv2.fillPoly(hi, [pts((cxp, cyp), a, b)], col.tolist(), cv2.LINE_AA, shift=4)
+                cv2.fillPoly(cov, [pts((cxp, cyp), a, b)], 1.0, cv2.LINE_AA, shift=4)
+            cv2.line(ridge, tuple(pts((cxp, cyp))[0]), tuple(pts(o)[0]), 1.0, max(1, S // 2), cv2.LINE_AA, shift=4)
+        # A sheen sweeps across every few seconds.
+        sweep = ((t - (self.star_t or 0)) % 3.2) / 1.1
+        if sweep < 1.0:
+            yy, xx = np.mgrid[0:hi.shape[0], 0:hi.shape[1]].astype(np.float32)
+            diag = (xx * 0.7 + yy * 0.5) / (hi.shape[1] * 0.7 + hi.shape[0] * 0.5)
+            band = np.exp(-((diag - (sweep * 1.4 - 0.2)) / 0.05) ** 2) * cov
+            hi += band[..., None] * np.array(WHITE, np.float32) * 0.55
+        cell_col = cv2.resize(hi, (cols, rows), interpolation=cv2.INTER_AREA)
+        cell_cov = cv2.resize(cov, (cols, rows), interpolation=cv2.INTER_AREA)
+        cell_ridge = cv2.resize(ridge, (cols, rows), interpolation=cv2.INTER_AREA)
+        gy, gx = np.gradient(cell_cov)
+        boost = 1.0 + 1.0 * self.star_flash()
+        pulse = 1.0 + 0.15 * math.sin(t * 3.0)
+        rr, cc = np.nonzero(cell_cov > 0.05)
+        r_abs, c_abs = rr + r0, cc + c0
+        ok = (r_abs >= 0) & (r_abs < self.R) & (c_abs >= 0) & (c_abs < self.C)
+        rr, cc, r_abs, c_abs = rr[ok], cc[ok], r_abs[ok], c_abs[ok]
+        cv_ = cell_cov[rr, cc]
+        avg = cell_col[rr, cc] / np.maximum(cv_, 1e-3)[:, None]
+        bg = cell_col[rr, cc] * 0.92
+        # Which ridge (centre -> tip) each cell is nearest in angle, for ridge glyphs.
+        ang = np.arctan2((rr + 0.5) * CH - cyp, (cc + 0.5) * CW - cxp)
+        ridge_dirs = np.array([math.atan2(o[1] - cyp, o[0] - cxp) for o in outer])
+        near = np.argmin(np.abs(np.angle(np.exp(1j * (ang[:, None] - ridge_dirs[None, :])))), axis=1)
+        edge_deg = np.degrees(np.arctan2(gy[rr, cc] / CH, gx[rr, cc] / CW)) + 90
+        tw_seed = int(t * 3)
+        for i in range(len(rr)):
+            r, c, k = int(r_abs[i]), int(c_abs[i]), float(cv_[i])
+            glow = 0.08 * pulse * boost * k
+            ch, col, bold = " ", WHITE, False
+            if 0.2 < k < 0.72:                             # outline: smooth the diagonal edges
+                g = _line_glyph(edge_deg[i])
+                if g in "/\\":
+                    ch, col, bold = g, mix(STAR_LIGHT, WHITE, 0.25), True
+            elif k >= 0.72 and cell_ridge[rr[i], cc[i]] > 0.25:   # a crease from the centre to a tip
+                ch = _line_glyph(math.degrees(ridge_dirs[near[i]]))
+                col = mix(tuple(avg[i]), STAR_LIGHT, 0.45)
+            elif k >= 0.72 and _hash01(r, c, tw_seed) < 0.05:     # facets twinkle here and there
+                ch, col, bold, glow = "*", WHITE, True, glow + 0.4
+            grid.put(r, c, ch, col, glow, bold, tuple(float(v) for v in bg[i]))
+            grid.glow[r, c] += avg[i] * 0.04 * boost * k
+        cr, cc_ = int(round(sr)), int(round(scol))       # bright heart
+        grid.put(cr, cc_, "*", WHITE, 0.6 * boost, True, tuple(float(v) for v in cell_col[cr - r0, cc_ - c0]))
+        self._star = {"cx": (c0 * CW + cxp), "cy": (r0 * CH + cyp), "Ro": Ro, "outer": [
+            (c0 * CW + x, r0 * CH + y) for x, y in outer], "flip": flip}
+
+    def _star_sprites(self, add) -> None:
+        """Rotating light rays, tip twinkles, orbiting sparkles, a lens streak and the
+        shockwave of a clap: all free-moving, so they turn smoothly."""
+        st = self._star
+        if st is None:
+            return
+        t = self.now
+        CW, CH = 8, 14
+        cx, cy, Ro = st["cx"], st["cy"], st["Ro"]
+        boost = 1.0 + 0.8 * self.star_flash()
+        tree = self.tree[2]
+
+        def at(px, py):                                   # pixel -> sprite cell coords
+            return px / CW - 0.5, py / CH - 0.5
+
+        def visible(x, y):                                # not over the tree
+            r, c = np.round(y).astype(int), np.round(x).astype(int)
+            ok = (r >= 0) & (r < self.R) & (c >= 0) & (c < self.C)
+            out = ok.copy()
+            out[ok] = ~tree[r[ok], c[ok]]
+            return out
+
+        # Rays: ten, long and short, turning slowly and flickering.
+        for k in range(10):
+            a = k * math.pi / 5 + t * 0.12
+            length = (2.5 if k % 2 == 0 else 1.75) * Ro
+            u = np.arange(1.18 * Ro, length, 10.0, dtype=np.float32)
+            fade = (1 - (u - 1.18 * Ro) / (length - 1.18 * Ro)) ** 1.6
+            flick = 0.55 + 0.45 * math.sin(t * 2.3 + k * 1.7)
+            x, y = at(cx + u * math.cos(a), cy + u * math.sin(a))
+            ok = visible(x, y)
+            col = np.array(STAR_LIGHT, np.float32) * (fade * flick * 0.7 * boost)[:, None]
+            idx = np.full(len(u), ord(".") - FIRST)
+            idx[:2] = ord("+") - FIRST                       # brighter where the beam leaves the star
+            add(x[ok], y[ok], idx[ok], col[ok], col[ok] * 0.7)
+
+        # Lens streak: a thin horizontal line of light through the star, pulsing.
+        fl = (0.55 + 0.45 * math.sin(t * 1.7)) * boost
+        u = np.arange(-3.2 * Ro, 3.2 * Ro, 8.0, dtype=np.float32)
+        u = u[np.abs(u) > 0.9 * Ro]
+        k = (1 - np.abs(u) / (3.2 * Ro)) ** 2 * fl
+        x, y = at(cx + u, np.full_like(u, cy))
+        col = np.array(mix(STAR_LIGHT, rgb(170, 200, 255), 0.35), np.float32) * (k * 0.6)[:, None]
+        add(x, y, ord("-") - FIRST, col, col * 0.4)
+
+        # Twinkles flaring on the tips: a four-pointed glint that grows and fades.
+        for t0, tip in self.star_twinkles:
+            q = (t - t0) / 0.5
+            amp = math.sin(math.pi * q)
+            px, py = st["outer"][tip]
+            arm = 1.0 + 2.2 * amp
+            pts = [(0, 0, "*")] + [(s * d, 0, "-") for s in (-1, 1) for d in np.arange(1, arm + 0.01)] + \
+                  [(0, s * d * 0.6, "|") for s in (-1, 1) for d in np.arange(1, arm * 0.8 + 0.01)]
+            for dx, dy, ch in pts:
+                fall = 1 - (abs(dx) + abs(dy)) / (arm + 1)
+                col = np.array(WHITE, np.float32) * amp * fall
+                x, y = at(px + dx * CW, py + dy * CH)
+                add(x, y, ord(ch) - FIRST + (N_GLYPHS if ch == "*" else 0), col, col * 0.8)
+
+        # Sparkles orbiting on a tilted ring: bright in front, dim behind.
+        for k in range(4):
+            for n in range(6):
+                a = t * 1.5 + k * math.pi / 2 - n * 0.07
+                depth = math.sin(a)
+                px = cx + math.cos(a) * 1.5 * Ro
+                py = cy + depth * 0.28 * Ro - math.cos(a) * 0.12 * Ro
+                k_ = (0.35 + 0.65 * (depth + 1) / 2) * (1 - n / 6)
+                if depth < 0 and abs(px - cx) < 0.6 * Ro:
+                    continue                              # passing behind the star
+                col = np.array(mix(STAR_LIGHT, WHITE, 0.5), np.float32) * k_
+                x, y = at(px, py)
+                add(x, y, ord("*" if n == 0 else ".") - FIRST + (N_GLYPHS if n == 0 else 0), col, col * 0.6)
+
+        # A clap sends a golden shockwave out from the star.
+        tau = (t - self.star_ring_t) / 0.8
+        if 0 <= tau < 1:
+            rad = Ro * (1.0 + 4.0 * (1 - (1 - tau) ** 2.5))
+            phi = np.linspace(0, 2 * math.pi, 120, endpoint=False)
+            x, y = at(cx + rad * np.cos(phi), cy + rad * 0.62 * np.sin(phi))
+            col = np.array(mix(GOLD, WHITE, 0.4), np.float32) * (1 - tau) ** 1.4
+            idx = np.where(np.arange(120) % 4 == 0, ord("*") - FIRST, ord(".") - FIRST)
+            add(x, y, idx, col, col * 0.6)
 
 def _present_cells(w: int, body: int, depth: int, style) -> tuple[list, int]:
-    """A wrapped box drawn in oblique 3D: the lid recedes up and to the right by `depth`
-    rows, and the right side shows. Lit from the upper left: bright lid, mid front, dark
-    side. The ribbon runs over the lid and down the front, the band wraps round the side,
-    and a bow sits on top. Returns cells (dr, dc, ch, colour, bold) and the bow's column."""
+    """A solid wrapped box drawn in oblique 3D: the lid recedes up and to the right by
+    `depth` rows, and the right side shows. Every cell has a background colour, so the
+    faces are filled; edges, ribbon and paper pattern are characters on top. Lit from the
+    upper left: bright lid, mid front, dark side. Returns cells
+    (dr, dc, ch, colour, bold, background) and the bow's column."""
     box, ribbon, pattern = style
     mid = w // 2
-    lid, side, edge = mix(box, WHITE, 0.32), scale(box, 0.45), scale(box, 0.95)
-    rib_side = scale(ribbon, 0.55)
     D = depth
     H = 1 + D + body
     last = H - 1
     band = D + 1 + (body - 1) // 2
+    lid_bg = scale(mix(box, WHITE, 0.25), 0.80)
+    side_bg = scale(box, 0.30)
+    rib_bg, rib_fg = scale(ribbon, 0.72), mix(ribbon, WHITE, 0.35)
+    hi, crease = mix(box, WHITE, 0.55), scale(box, 0.25)
     cells: dict[tuple[int, int], tuple] = {}
 
-    def put(r, c, ch, col, bold=False):
-        cells[(r, c)] = (ch, col, bold)
+    def put(r, c, ch, col, bg=None, bold=False):
+        cells[(r, c)] = (ch, col, bold, bg)
 
-    def paper(r, c, k):
-        """Wrapping paper: a dim texture with a brighter pattern on top."""
-        if pattern == "stripes":
-            return ("\\", scale(mix(box, WHITE, 0.3), k)) if (r + c) % 3 == 0 else (":", scale(box, 0.42 * k))
+    def paper(r, c):
+        """Wrapping paper at a front cell: (char, colour, background)."""
+        k = 1.06 - 0.26 * c / w                         # lit from the left
+        base = scale(box, 0.64 * k)
+        if pattern == "stripes":                         # diagonal bands in two shades
+            on = (r + c) % 4 < 2
+            return " ", base, (scale(mix(box, WHITE, 0.35), 0.78 * k) if on else base)
         if pattern == "dots":
-            return ("o", scale(mix(box, WHITE, 0.5), k)) if (c % 3 == 1 and r % 2 == 1) else ("#", scale(box, 0.34 * k))
-        if pattern == "checks":
-            return ("#", scale(box, 0.7 * k)) if (c // 2 + r) % 2 == 0 else (":", scale(box, 0.4 * k))
-        return ("*", mix(box, WHITE, 0.6)) if (c * 7 + r * 3) % 5 == 0 else (":", scale(box, 0.42 * k))
+            dot = c % 3 == 1 and (r + c // 3) % 2 == 1
+            return ("o" if dot else " "), mix(box, WHITE, 0.7), base
+        if pattern == "checks":                          # gingham
+            return " ", base, (base if (c // 2 + r) % 2 == 0 else scale(box, 0.42 * k))
+        star = (c * 7 + r * 3) % 5 == 0
+        return ("*" if star else " "), mix(GOLD, WHITE, 0.4), base
 
     for c in range(D, D + w - 1):                       # back edge of the lid
-        put(0, c, "_", lid)
+        put(0, c, "_", mix(box, WHITE, 0.4))
     for j in range(1, D + 1):                           # the lid, receding
         x0 = D - j
-        put(j, x0, "/", lid)
+        put(j, x0, "/", hi, scale(lid_bg, 0.5))
         for c in range(x0 + 1, x0 + w - 1):
-            put(j, c, "_" if j == D else ":", lid if j == D else scale(lid, 0.4))
-        put(j, x0 + mid, "/", ribbon, True)
-        put(j, x0 + w - 1, "/", lid)
+            put(j, c, "_" if j == D else " ", hi if j == D else lid_bg, lid_bg)
+        put(j, x0 + mid, "/" if j < D else "|", rib_fg, rib_bg, True)
+        put(j, x0 + w - 1, "/", hi, scale(lid_bg, 0.5))
         for c in range(x0 + w, D + w - 1):
-            put(j, c, ":", scale(side, 0.6))
-        put(j, D + w - 1, "|", side)
+            put(j, c, " ", side_bg, side_bg)
+        put(j, D + w - 1, "|", scale(box, 0.55), side_bg)
     for r in range(D + 1, H):                           # the front
         for c in range(w):
-            if c in (0, w - 1):
-                put(r, c, "|", edge)
-            elif c == mid:
-                put(r, c, "+" if r == band else "|", ribbon, True)
+            ch, col, bg = paper(r, c)
+            if c == mid:
+                put(r, c, "+" if r == band else "|", rib_fg, rib_bg, True)
             elif r == band:
-                put(r, c, "=", ribbon)
+                put(r, c, "=", rib_fg, rib_bg)
+            elif c == 0:
+                put(r, c, "|", hi, bg)
+            elif c == w - 1:
+                put(r, c, "|", crease, bg)
             elif r == last:
-                put(r, c, "_", edge)
+                put(r, c, "_", crease, bg)
             else:
-                ch, col = paper(r, c, 1.08 - 0.3 * c / w)
-                put(r, c, ch[0], col)
+                put(r, c, ch, col, bg)
         for k in range(D):                              # the right side
             c = w + k
             if r == last - k:
-                put(r, c, "/", side)
+                put(r, c, "/", scale(box, 0.55), scale(side_bg, 0.5))
             elif r < last - k:
                 if r == band:
-                    put(r, c, "=", rib_side)
+                    put(r, c, "=", scale(ribbon, 0.7), scale(ribbon, 0.38))
                 else:
-                    put(r, c, "|" if k == D - 1 else ":", side if k == D - 1 else scale(side, 0.6))
+                    put(r, c, "|" if k == D - 1 else " ", scale(box, 0.55), side_bg)
     bow_c = mid + (D + 1) // 2
-    put(0, bow_c - 3, "~", rib_side)                    # ribbon tails beside the bow
-    put(0, bow_c + 3, "~", rib_side)
+    put(0, bow_c - 3, "~", scale(ribbon, 0.6))          # ribbon tails beside the bow
+    put(0, bow_c + 3, "~", scale(ribbon, 0.6))
     for i in range(5):
-        put(0, bow_c - 2 + i, BOW_FRAMES[0][i], ribbon, True)
-    return [(r, c, ch, col, bold) for (r, c), (ch, col, bold) in sorted(cells.items())], bow_c
+        put(0, bow_c - 2 + i, BOW_FRAMES[0][i], rib_fg, rib_bg if i == 2 else None, True)
+    return [(r, c, ch, col, bold, bg) for (r, c), (ch, col, bold, bg) in sorted(cells.items())], bow_c

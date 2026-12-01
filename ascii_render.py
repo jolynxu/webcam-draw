@@ -25,24 +25,32 @@ FONT_CANDIDATES = [
 
 
 class Grid:
-    """A rows x cols layer of coloured characters, plus glow and bold layers."""
+    """A rows x cols layer of coloured characters, plus glow, bold and background layers.
+    A cell's background colour fills the whole cell behind its glyph (like a terminal's
+    background colour), which is how solid shapes are drawn."""
 
     def __init__(self, rows: int, cols: int):
         self.rows, self.cols = rows, cols
         self.chars = np.zeros((rows, cols), np.uint8)          # glyph index (0 = space)
         self.colors = np.zeros((rows, cols, 3), np.float32)    # BGR 0..255
         self.glow = np.zeros((rows, cols, 3), np.float32)      # BGR glow amount
+        self.bg = np.zeros((rows, cols, 3), np.float32)        # BGR cell background
         self.bold = np.zeros((rows, cols), bool)
         self.occupied = np.zeros((rows, cols), bool)
+        self.has_bg = False
 
     def clear(self) -> None:
         self.chars.fill(0)
         self.colors.fill(0)
         self.glow.fill(0)
+        if self.has_bg:
+            self.bg.fill(0)
+            self.has_bg = False
         self.bold.fill(False)
         self.occupied.fill(False)
 
-    def put(self, r: int, c: int, ch: str, color, glow: float = 0.0, bold: bool = False) -> None:
+    def put(self, r: int, c: int, ch: str, color, glow: float = 0.0, bold: bool = False,
+            bg=None) -> None:
         if 0 <= r < self.rows and 0 <= c < self.cols:
             self.chars[r, c] = ord(ch) - FIRST
             self.colors[r, c] = color
@@ -50,6 +58,9 @@ class Grid:
             self.bold[r, c] = bold
             if glow > 0:
                 self.glow[r, c] = (color[0] * glow, color[1] * glow, color[2] * glow)
+            if bg is not None:               # otherwise the glyph sits on what's there
+                self.bg[r, c] = bg
+                self.has_bg = True
 
     def text(self, r: int, c: int, s: str, color, glow: float = 0.0,
              opaque_spaces: bool = False, bold: bool = False) -> None:
@@ -137,15 +148,22 @@ class GlyphAtlas:
             bold = np.maximum(regular, np.roll(regular, 1, axis=2))
         self.tiles = np.concatenate([regular, bold])        # index + N_GLYPHS = bold
 
-    def render(self, chars: np.ndarray, colors: np.ndarray, bold: np.ndarray | None = None) -> np.ndarray:
-        """chars (R,C) + colors (R,C,3) [+ bold (R,C)] -> float32 image (R*h, C*w, 3)."""
+    def render(self, chars: np.ndarray, colors: np.ndarray, bold: np.ndarray | None = None,
+               bg: np.ndarray | None = None) -> np.ndarray:
+        """chars (R,C) + colors (R,C,3) [+ bold (R,C)] [+ cell backgrounds (R,C,3)]
+        -> float32 image (R*h, C*w, 3). Glyphs are drawn over their background."""
         rows, cols = chars.shape
         idx = chars.astype(np.intp)
         if bold is not None:
             idx = idx + bold * N_GLYPHS
         g = self.tiles[idx].transpose(0, 2, 1, 3).reshape(rows * self.h, cols * self.w)
-        col = cv2.resize(colors, (cols * self.w, rows * self.h), interpolation=cv2.INTER_NEAREST)
-        return cv2.multiply(cv2.merge([g, g, g]), col)
+        size = (cols * self.w, rows * self.h)
+        col = cv2.resize(colors, size, interpolation=cv2.INTER_NEAREST)
+        g3 = cv2.merge([g, g, g])
+        if bg is None:
+            return cv2.multiply(g3, col)
+        back = cv2.resize(bg, size, interpolation=cv2.INTER_NEAREST)
+        return cv2.add(cv2.multiply(g3, cv2.subtract(col, back)), back)   # back*(1-g) + col*g
 
 
 @dataclass
@@ -158,6 +176,7 @@ class Sprites:
     idx: np.ndarray
     colors: np.ndarray
     glow: np.ndarray
+    bg: np.ndarray | None = None     # (N, 3) cell background behind the glyph (0 = none)
 
     def __len__(self) -> int:
         return len(self.xs)
@@ -169,21 +188,26 @@ def render_sprites(img: np.ndarray, atlas: GlyphAtlas, sp: Sprites) -> None:
     h, w = atlas.h, atlas.w
     x0 = np.round(sp.xs).astype(np.intp)
     y0 = np.round(sp.ys).astype(np.intp)
-    keep = (x0 > -w) & (x0 < W) & (y0 > -h) & (y0 < H) & (sp.colors.max(axis=1) > 1.0)
+    has_bg = sp.bg.max(axis=1) > 0.5 if sp.bg is not None else np.zeros(len(x0), bool)
+    keep = (x0 > -w) & (x0 < W) & (y0 > -h) & (y0 < H) & ((sp.colors.max(axis=1) > 1.0) | has_bg)
     if not keep.any():
         return
     x0, y0, idx, col = x0[keep], y0[keep], sp.idx[keep], sp.colors[keep]
+    has_bg = has_bg[keep]
+    back = sp.bg[keep] if sp.bg is not None else np.zeros_like(col)
     bx0, by0 = max(0, int(x0.min())), max(0, int(y0.min()))
     bx1, by1 = min(W, int(x0.max()) + w), min(H, int(y0.max()) + h)
     bw, bh = bx1 - bx0, by1 - by0
     tiles = atlas.tiles[idx]                                          # (N, h, w)
     yy = (y0 - by0)[:, None, None] + np.arange(h)[None, :, None]
     xx = (x0 - bx0)[:, None, None] + np.arange(w)[None, None, :]
-    valid = (tiles > 0.02) & (yy >= 0) & (yy < bh) & (xx >= 0) & (xx < bw)
+    # Sprites with a background fill their whole cell; others only where the glyph is.
+    valid = ((tiles > 0.02) | has_bg[:, None, None]) & (yy >= 0) & (yy < bh) & (xx >= 0) & (xx < bw)
     n = np.broadcast_to(np.arange(len(idx))[:, None, None], tiles.shape)[valid]
     flat = ((yy * bw + xx) * 3)[valid]
     a = tiles[valid]
-    weights = (a[:, None] * col[n]).ravel()
+    # Additive onto black: back + a * (col - back) puts the glyph over its background.
+    weights = (back[n] + a[:, None] * (col[n] - back[n])).ravel()
     flat3 = (flat[:, None] + np.arange(3)).ravel()
     acc = np.bincount(flat3, weights, minlength=bw * bh * 3).astype(np.float32)
     img[by0:by1, bx0:bx1] += acc.reshape(bh, bw, 3)
@@ -211,7 +235,7 @@ def compose(atlas: GlyphAtlas, grid: Grid, glow_strength: float = 1.0,
             sprites: Sprites | None = None) -> np.ndarray:
     """Render the grid on black (empty cells are glyph 0 / colour 0), add the sprites
     and the glow."""
-    img = atlas.render(grid.chars, grid.colors, grid.bold)
+    img = atlas.render(grid.chars, grid.colors, grid.bold, grid.bg if grid.has_bg else None)
     extra = None
     if sprites is not None and len(sprites):
         H, W = img.shape[:2]

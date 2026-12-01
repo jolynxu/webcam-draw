@@ -32,7 +32,7 @@ On macOS, give your terminal camera access in System Settings → Privacy & Secu
 | Gesture | Effect |
 |---|---|
 | Twirl your index finger in circles | About half a circle sets the tree swirling into existence (~2.5 s, in the direction you twirl). Once it stands, keep twirling: lights, tinsel and ornaments cascade down from the top (~3 circles to fully light it) |
-| Clap | A glowing star pops onto the top with a burst of sparkles (once the tree stands) |
+| Clap | A golden star pops onto the top with a flash, a shockwave and a burst of sparkles, and every light flares (once the tree stands). Clap again and it flips round |
 | Snap your fingers | A present pops into being in a burst of glitter where you snapped and drops under the tree (once the tree stands) |
 | Open palm | It starts snowing; snow piles up on the ground, the branches and the presents |
 | Fist, held ~1 s | The tree swirls back up and away, and the screen goes black again |
@@ -51,10 +51,15 @@ Effects build up and stay until you reset.
 - Once lit, the lights cycle every ~12 s between twinkle, chase, alternate and a rainbow wave.
 - While you twirl, a spark races along the light string to each newly lit bulb.
 - Tinsel shimmers, baubles swing and glint, and candy canes flash.
-- The star's rays turn, sparkles orbit it, and a lens flare pulses.
-- Presents are wrapped 3D boxes with a lid, a shaded side, patterned paper, a ribbon and a bow.
-  They glide down trailing glitter, squash and bounce when they land with a puff of snow, stack
-  on each other's lids, and now and then a glint runs along the ribbon or the bow wiggles.
+- The star is a solid, beveled 3D star whose facets catch a slowly moving light. It pops in with
+  an elastic bounce while spinning into place, then breathes and wobbles gently. A sheen sweeps
+  across it, glints flare on its tips, sparkles orbit it on a tilted ring, rays of light turn
+  around it, a lens streak pulses, and magic dust drifts down onto the tree.
+- Presents are solid wrapped 3D boxes (character cells with filled backgrounds) with a lit lid,
+  a shaded side, patterned paper (stripes, gingham, dots or stars), a ribbon and a bow.
+  They hop up where you snapped, fly in an arc under gravity trailing glitter, land with a puff
+  of snow and bounce a couple of times before settling, stack on each other's lids (riding the
+  one below if it's still moving), and now and then a glint runs along the ribbon or the bow wiggles.
 - Snowflakes tumble in three layers of depth, drift with the wind and puff up when they land.
 
 ## Sound

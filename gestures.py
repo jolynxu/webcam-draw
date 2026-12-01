@@ -96,6 +96,11 @@ class TwirlDetector:
     def trail(self) -> list[tuple[float, float]]:
         return [(x, y) for _, x, y in self.hist]
 
+    @property
+    def direction(self) -> int:
+        """+1 if the finger is going round clockwise on screen, -1 if anticlockwise."""
+        return 1 if self.trend >= 0 else -1
+
     def update(self, t: float, hand: Hand | None) -> float:
         if hand is None or hand.pose != "point":
             self.reset()

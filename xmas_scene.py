@@ -1,13 +1,17 @@
 """The ASCII Christmas scene: night scenery, tree, lights, ornaments, star, presents, snow.
 
-Everything lives on a character grid (rows x cols). `Scene.update(t)` advances the
-animation, `Scene.draw(grid)` paints it. Gestures call `add_lights`, `pop_star`,
-`spawn_present` and `snow`.
+It starts black. Twirling grows the tree: its characters swirl in on a vortex and land
+from the ground up, the night fades in, and further twirling lights it from the top down.
+
+Most things live on a character grid (rows x cols): `Scene.update(t)` advances the
+animation and `Scene.draw(grid)` paints the grid. Things in motion (the flying tree
+characters, the vortex, sparks) are free-moving sprites from `Scene.sprites()`, so they
+glide pixel by pixel instead of hopping cell to cell. Gestures call `add_twirl`,
+`pop_star`, `spawn_present`, `snow` and `dismantle`.
 """
 
 from __future__ import annotations
 
-import bisect
 import colorsys
 import math
 import random
@@ -15,7 +19,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ascii_render import FIRST, Grid
+from ascii_render import FIRST, N_GLYPHS, Grid, Sprites
 
 
 def rgb(r: float, g: float, b: float) -> tuple[float, float, float]:
@@ -29,6 +33,14 @@ def scale(color, k: float):
 
 def mix(a, b, k: float):
     return (a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k)
+
+
+def _smootherstep(x):
+    return x * x * x * (x * (x * 6 - 15) + 10)
+
+
+def _gidx(chars: str) -> np.ndarray:
+    return np.array([ord(ch) - FIRST for ch in chars], np.intp)
 
 
 def _hash01(*xs: int) -> float:
@@ -63,6 +75,9 @@ HILL_MID = rgb(104, 120, 156)
 GROUND = rgb(170, 186, 214)
 PINE_FAR = rgb(30, 60, 70)
 PINE_MID = rgb(36, 82, 78)
+
+MINT = rgb(150, 255, 200)
+SPARK_COLORS = np.array([MINT, GOLD, WHITE, rgb(190, 255, 120)], np.float32)
 
 LEFT_NEEDLES = "////^^'"
 RIGHT_NEEDLES = "\\\\\\\\^^'"
@@ -202,6 +217,11 @@ class Scene:
     MAX_DRIFT = 3.0
     MODE_PERIOD = 12.0
     MODES = ("twinkle", "chase", "alternate", "wave")
+    COMMIT = 0.13          # twirl progress (~half a circle) that sets the tree growing
+    BUILD_RATE = 0.40      # build units per second: the whole swirl-in takes ~2.5 s
+    UNBUILD_RATE = 0.9
+    FLIGHT = 0.30          # build units each character spends flying in
+    LIGHT_RATE = 0.35      # max lights progress per second: the cascade stays smooth
 
     def __init__(self, rows: int, cols: int, seed: int = 7):
         self.R, self.C = rows, cols
@@ -217,6 +237,7 @@ class Scene:
         self._build_scenery()
         self._build_tree()
         self._build_decorations()
+        self._build_flight()
         self.reset()
 
     # ================================================================ build
@@ -331,6 +352,7 @@ class Scene:
                  (0.45, 0.70, 0.20, 0.64), (0.62, 0.86, 0.27, 0.77), (0.78, 1.00, 0.34, 0.89)]
         spans = [(top + round(a * (H - 1)), top + round(b * (H - 1)), w0 * H, w1 * H)
                  for a, b, w0, w1 in tiers]
+        self.spans = spans
 
         for ti in reversed(range(len(spans))):          # bottom tier first; upper tiers overhang
             r0, r1, w0, w1 = spans[ti]
@@ -469,26 +491,88 @@ class Scene:
                 continue
             placed.append((r, c, kind))
             used.update(cells)
-        order = list(range(len(placed)))
-        rng.shuffle(order)
+        def row_u(r):                      # 0 at the tree top, 1 at the foliage bottom
+            return min(1.0, max(0.0, (r - self.top) / (self.H - 1)))
+
+        # Ornaments and sparkles follow the lights down the tree, just behind them.
         self.ornaments: list[Ornament] = []
-        for k, (r, c, kind) in zip(order, placed):
+        for r, c, kind in placed:
             color = {"cane": RED, "bow": RED, "ginger": rgb(196, 120, 60)}.get(kind) or rng.choice(BAUBLE_COLORS)
-            self.ornaments.append(Ornament(r, c, kind, color, 0.3 + 0.65 * k / max(1, len(placed)),
+            self.ornaments.append(Ornament(r, c, kind, color, min(1.0, thr(row_u(r)) + rng.uniform(0.02, 0.06)),
                                            rng.uniform(0, 6.28), rng.uniform(3.0, 7.0)))
 
-        # Fairy sparkles: tiny white twinkles that come in during the second half.
         free = [(r, c) for r, c in candidates if (r, c) not in used]
         for r, c in free[: int(self.H * 1.5)]:
-            self.items.append(Item(r, c, ".", WHITE, 0.45 + 0.55 * rng.random(), "fairy",
+            self.items.append(Item(r, c, ".", WHITE, min(1.0, thr(row_u(r)) + rng.uniform(0.03, 0.1)), "fairy",
                                    phase=rng.uniform(0, 2 * math.pi), speed=rng.uniform(3.0, 7.0)))
+
+    def _build_flight(self) -> None:
+        """Per-character flight paths for the swirl-in, as numpy arrays.
+
+        Each tree character waits `delay` (in build units), then flies for FLIGHT: it starts
+        high on a wide funnel around the trunk, spirals down and inwards, and lands on its
+        spot on the front of the tree. Tub and trunk come first, then the foliage from the
+        bottom up, so the tree grows like a whirlwind settling."""
+        chars, colors, mask = self.tree
+        rr, cc = np.nonzero(mask)
+        n = len(rr)
+        H, cx, fb, g = self.H, self.cx, self.fb, self.ground
+        rng = np.random.default_rng(self.seed + 5)
+        j = rng.random((5, n))
+        foliage = rr <= fb
+        up = np.clip((fb - rr) / max(1, H - 1), 0, 1)                      # 0 bottom .. 1 top
+        base = np.clip((g - rr) / max(1, g - fb), 0, 1)
+        delay = np.where(foliage, 0.10 + 0.55 * up + 0.04 * j[0], 0.07 * base + 0.02 * j[0])
+        delay *= (1.0 - self.FLIGHT) / delay.max()
+        hw_row = np.where(self.hw[rr] > 0, self.hw[rr], 0)
+        rad = np.maximum(hw_row, np.abs(cc - cx)) + 0.5
+        self.fl = {
+            "r": rr, "c": cc, "glyph": chars[rr, cc].astype(np.intp), "color": colors[rr, cc],
+            "delay": delay, "end": delay + self.FLIGHT, "rad": rad,
+            "theta": np.arcsin(np.clip((cc - cx) / rad, -1, 1)),
+            # Mostly shared per row, so each row flies in as one coherent spinning ring.
+            "rho0": rad + 0.32 * H + 0.10 * H * j[1],
+            "lift": 0.16 * H + 0.10 * H * j[2],
+            "turns": (1.25 + 0.15 * j[3]) * 2 * math.pi,
+            "spark": SPARK_COLORS[(j[4] * len(SPARK_COLORS)).astype(int)],
+            "phase": (j[4] * 997).astype(int),
+        }
+        # A tier "locks in" when its last character lands: its hem flashes and puffs.
+        self.tier_events = []
+        for r0, r1, _w0, w1 in self.spans:
+            sel = foliage & (rr >= r0) & (rr <= r1)
+            if sel.any():
+                self.tier_events.append((float(self.fl["end"][sel].max()), r1, w1))
+        self.tier_events.sort()
+
+        # Wind ribbons orbiting the tree while it forms.
+        m = 150
+        self.ribbons = {
+            "v": rng.random(m), "phase": rng.random(m) * 2 * math.pi, "speed": rng.uniform(0.7, 1.4, m),
+            "extra": rng.uniform(2.0, 10.0, m), "rise": rng.uniform(0.02, 0.07, m),
+            "color": SPARK_COLORS[rng.integers(0, len(SPARK_COLORS), m)],
+        }
 
     # ================================================================ events
 
     def reset(self) -> None:
+        """Back to a black, empty screen."""
+        self.twirl_total = 0.0
+        self.committed = False
+        self.build_target = 0.0
+        self.build = 0.0
+        self.built_at: float | None = None
+        self.dismantling = False
+        self.spin = 1
+        self.night = 0.0
+        self.vortex_energy = 0.0
+        self.vortex_angle = 0.0
+        self.lights_target = 0.0
         self.progress = 0.0
         self.comet_u = 0.0
         self.comet_until = -1.0
+        self.sweep_t: float | None = None
+        self.hem_flashes: list[tuple[int, float, float]] = []
         self.star_t: float | None = None
         self.presents: list[Present] = []
         self.particles: list[Particle] = []
@@ -501,41 +585,99 @@ class Scene:
         self.present_cap = np.zeros((self.R, self.C), bool)
         self.toast_text: str | None = None
         self.toast_t = -10.0
+        self.need_tree_t = -10.0
+        self.blank_since = self.now
         for it in self.items:
             it.shown_at = None
         for o in self.ornaments:
             o.shown_at = None
+        self._flight()
+
+    @property
+    def built(self) -> bool:
+        return self.build >= 1.0 and not self.dismantling
 
     def toast(self, text: str) -> None:
         self.toast_text, self.toast_t = text, self.now
 
-    def add_lights(self, amount: float) -> None:
-        before = self.progress
-        self.progress = min(1.0, self.progress + amount)
+    def _need_tree(self) -> None:
+        if self.now - self.need_tree_t > 2.5 and not self.dismantling:
+            self.need_tree_t = self.now
+            self.toast("twirl a finger to grow the tree first")
+
+    def add_twirl(self, amount: float, direction: int = 1) -> None:
+        """Twirl progress: the first ~half circle sets the tree growing; once it stands,
+        more twirling lights it from the top down (~3 circles for all of it)."""
+        if self.dismantling or amount <= 0:
+            return
+        self.twirl_total += amount
+        self.vortex_energy = min(1.0, self.vortex_energy + amount * 6)
+        if not self.committed:
+            self.spin = 1 if direction >= 0 else -1
+            if self.twirl_total >= self.COMMIT:
+                self.committed = True
+                self.build_target = 1.0
+                self._burst(self.cx, self.ground - 3, 36, (8, 26), (0.5, 1.1), [MINT, GOLD, WHITE])
+            return
+        if self.build >= 1.0:
+            self.lights_target = min(1.0, self.lights_target + amount)
+
+    def dismantle(self) -> None:
+        """Reset with style: the tree swirls back up and away, then the screen goes black."""
+        if self.dismantling:
+            return
+        if self.build <= 0.0:
+            self.reset()
+            return
+        self.dismantling = True
+        self.snow_level = 0.0
+        self.lights_target = self.progress
+        for p in self.presents:                           # presents and star go poof
+            self._burst(p.x + p.w / 2, p.y + p.h / 2, 14, (4, 14), (0.3, 0.8), [p.style[0], p.style[1], WHITE])
+        if self.star_t is not None:
+            self._burst(self.cx, self.star_center[0], 40, (6, 22), (0.4, 1.0), [GOLD, STAR_CORE, WHITE])
+        self.presents = []
+        self.present_cap[:] = False
+        self.star_t = None
+
+    def _burst(self, x: float, y: float, n: int, speed, life, colors) -> None:
+        for _ in range(n):
+            a = self.rng.uniform(0, 2 * math.pi)
+            spd = self.rng.uniform(*speed)
+            lf = self.rng.uniform(*life)
+            self.particles.append(Particle(x, y, math.cos(a) * spd * 1.75, math.sin(a) * spd,
+                                           lf, lf, self.rng.choice(colors)))
+
+    def _reveal(self) -> None:
+        """Show every light and ornament the lights progress has reached."""
         for it in self.items:
             if it.shown_at is None and it.threshold <= self.progress:
                 it.shown_at = self.now
+                if it.kind == "bulb":                     # each bulb pops with a few sparks
+                    for _ in range(3):
+                        a = self.rng.uniform(0, 2 * math.pi)
+                        spd = self.rng.uniform(3, 8)
+                        lf = self.rng.uniform(0.25, 0.55)
+                        self.particles.append(Particle(it.c, it.r, math.cos(a) * spd * 1.75,
+                                                       math.sin(a) * spd - 2, lf, lf,
+                                                       self.rng.choice([it.color, WHITE])))
         for o in self.ornaments:
             if o.shown_at is None and o.threshold <= self.progress:
                 o.shown_at = self.now
-        if amount > 0:
-            self.comet_until = self.now + 0.4
-        if before < 1.0 <= self.progress:
-            self.toast("* fully lit! *")
 
-    def pop_star(self) -> None:
+    def pop_star(self) -> bool:
+        if not self.built:
+            self._need_tree()
+            return False
         first = self.star_t is None
         self.star_t = self.now
-        sr, sc = self.star_center
-        for _ in range(80):
-            a = self.rng.uniform(0, 2 * math.pi)
-            spd = self.rng.uniform(6, 24)
-            life = self.rng.uniform(0.7, 1.6)
-            self.particles.append(Particle(sc, sr, math.cos(a) * spd * 1.75, math.sin(a) * spd,
-                                           life, life, self.rng.choice([GOLD, STAR_CORE, WHITE])))
+        self._burst(self.cx, self.star_center[0], 80, (6, 24), (0.7, 1.6), [GOLD, STAR_CORE, WHITE])
         self.toast("* STAR! *" if first else "* sparkle! *")
+        return True
 
     def snow(self, dt: float) -> None:
+        if self.dismantling:
+            return
         if self.snow_level == 0:
             self.toast("* let it snow *")
         self.snow_level = min(1.0, self.snow_level + dt * 0.4)
@@ -548,6 +690,9 @@ class Scene:
             self.snow_level = 0.6
 
     def spawn_present(self, col: float) -> bool:
+        if not self.built:
+            self._need_tree()
+            return False
         if len(self.presents) >= self.MAX_PRESENTS:
             return False
         sizes = PRESENT_SIZES[:]
@@ -624,13 +769,17 @@ class Scene:
             alive.append(q)
         self.particles = alive
 
+        self._update_build(dt)
+
         # Lighting-up comet chases the newest light.
         target = max(0.0, (self.progress - 0.02) / 0.93)
         if self.comet_u < target:
             self.comet_u = min(target, self.comet_u + dt * 0.8)
             self.comet_until = max(self.comet_until, t + 0.15)
 
-        # Shooting stars.
+        # Shooting stars, once the night has faded in.
+        if self.meteor is None and t >= self.next_meteor and self.night < 0.6:
+            self.next_meteor = t + 3.0
         if self.meteor is None and t >= self.next_meteor:
             rng = self.rng
             right = rng.random() < 0.5
@@ -647,6 +796,55 @@ class Scene:
 
         self.puffs = [p for p in self.puffs if t - p[2] < 0.3]
         self._update_snow(dt)
+
+    def _update_build(self, dt: float) -> None:
+        t = self.now
+        self.vortex_energy *= math.exp(-1.5 * dt)
+        self.vortex_angle += self.spin * (1.6 + 3.5 * self.vortex_energy) * dt
+        prev = self.build
+        if self.dismantling:
+            self.build = max(0.0, self.build - self.UNBUILD_RATE * dt)
+            self.night = max(0.0, self.night - dt / 1.2)
+            self.drift *= math.exp(-2.5 * dt)
+            self.caps *= math.exp(-4.0 * dt)
+            if self.build <= 0.0:
+                self.reset()
+                return
+        else:
+            if self.build < self.build_target:
+                self.build = min(self.build_target, self.build + self.BUILD_RATE * dt)
+            if self.committed:
+                self.night = min(1.0, self.night + dt / 4.0)
+            for thr, row, w1 in self.tier_events:          # tiers lock in, bottom first
+                if prev < thr <= self.build:
+                    self.hem_flashes.append((row, w1, t))
+                    for k in range(int(w1 * 0.6)):
+                        x = self.cx + self.rng.uniform(-w1, w1)
+                        self.particles.append(Particle(x, row + 0.5, self.rng.uniform(-6, 6),
+                                                       self.rng.uniform(-3, 3), 0.5, 0.5,
+                                                       self.rng.choice([MINT, WHITE, GOLD])))
+            if prev < 1.0 <= self.build:                   # the tree is complete
+                self.built_at = t
+                self._burst(self.cx, self.top, 28, (8, 28), (0.6, 1.4), [MINT, GOLD])
+                self.toast("* keep twirling to light it up *")
+        self.hem_flashes = [h for h in self.hem_flashes if t - h[2] < 0.6]
+
+        if self.progress < self.lights_target and self.built:
+            before = self.progress
+            self.progress = min(self.lights_target, self.progress + self.LIGHT_RATE * dt)
+            self._reveal()
+            if before < 1.0 <= self.progress:
+                self.sweep_t = t
+                self.toast("* fully lit! *")
+        self._flight()
+
+    def _flight(self) -> None:
+        """Where every tree character is in its flight right now (0 waiting .. 1 landed)."""
+        f = self.fl
+        self.fs = np.clip((self.build - f["delay"]) / self.FLIGHT, 0.0, 1.0)
+        self.landed = self.fs >= 1.0
+        self.landed2d = np.zeros((self.R, self.C), bool)
+        self.landed2d[f["r"][self.landed], f["c"][self.landed]] = True
 
     def wind(self) -> float:
         t = self.now
@@ -682,7 +880,8 @@ class Scene:
                     self._settle_ground(c)
                     self.puffs.append((r - 1, c, self.now))
                     continue
-                if (self.cap_mask[r, c] or self.present_cap[r, c]) and rng.random() < 0.05:
+                if ((self.present_cap[r, c] or (self.build >= 1 and self.cap_mask[r, c]))
+                        and rng.random() < 0.05):
                     self.caps[r, c] = min(1.0, self.caps[r, c] + 0.34)
                     self.puffs.append((r - 1, c, self.now))
                     continue
@@ -703,6 +902,9 @@ class Scene:
         t = self.now
         amp = 2.5 + 4.0 * self.snow_level
         offset = amp * math.sin(t * 2 * math.pi / 6.0) + 0.8 * math.sin(t * 2.3)
+        if self.built_at is not None and t - self.built_at < 3.0:    # "boing" as it lands
+            tau = t - self.built_at
+            offset += 10.0 * self.spin * math.exp(-2.2 * tau) * math.sin(8.0 * tau)
         half = int(self.hw[self.fb]) + 14
         r0 = max(0, int(self.star_center[0]) - 9)
         return (offset, (self.cx - half) * cell_w, (self.cx + half) * cell_w,
@@ -733,14 +935,21 @@ class Scene:
         t = self.now
         R, C = self.R, self.C
 
-        # --- night scenery
-        grid.blit(self.bg[2], self.bg[0], self.bg[1])
-        for r, c in self.moon_cells:
-            grid.glow[r, c] = scale(MOON, 0.05)
-        for r, c, ch, ph, sp, br in self.sky:
-            b = 0.5 + 0.5 * math.sin(t * sp + ph)
-            if b > 0.15:
-                grid.put(r, c, ch, scale(SKY_STAR, br * (0.4 + 0.6 * b)), 0.12 * b if ch in "+*" else 0.0)
+        # --- night scenery, fading in as the tree forms
+        night = _smootherstep(self.night)
+        if night > 0.01:
+            grid.blit(self.bg[2], self.bg[0], self.bg[1] * night)
+            for r, c in self.moon_cells:
+                grid.glow[r, c] = scale(MOON, 0.05 * night)
+            for r, c, ch, ph, sp, br in self.sky:
+                b = 0.5 + 0.5 * math.sin(t * sp + ph)
+                if b > 0.15:
+                    grid.put(r, c, ch, scale(SKY_STAR, night * br * (0.4 + 0.6 * b)),
+                             0.12 * b * night if ch in "+*" else 0.0)
+        elif self.twirl_total == 0 and not self.dismantling and t - self.blank_since > 0.8:
+            k = min(1.0, (t - self.blank_since - 0.8) / 1.5) * (0.75 + 0.25 * math.sin(t * 2.0))
+            hint = "~  twirl a finger to grow a tree  ~"
+            grid.text(R // 2 - 3, (C - len(hint)) // 2, hint, scale(GOLD, 0.85 * k), 0.12 * k)
         if self.meteor is not None:
             m = self.meteor
             k = 1.0 - (t - m.t0) / m.life
@@ -763,17 +972,41 @@ class Scene:
                 grid.put(self.ground - full, c, "'" if glint else ("." if frac < 0.45 else "~"),
                          WHITE if glint else scale(SNOW, 0.85), 0.5 if glint else 0.0)
 
-        # --- tree body, whitened where snow has settled, a little brighter once lit
+        # --- tree body (the characters that have landed), whitened where snow has
+        # settled, brighter once lit, with a pulse when it completes
         chars, colors, mask = self.tree
-        cap = (np.clip(self.caps, 0, 1) * 0.85)[..., None]
-        lit = 1.0 + 0.25 * self.progress
-        tinted = np.minimum(colors * lit, 255) * (1 - cap) + np.array(SNOW, np.float32) * cap
-        grid.blit(mask, chars, tinted)
+        on = self.landed2d
+        if self.build > 0:
+            cap = (np.clip(self.caps, 0, 1) * 0.85)[..., None]
+            lit = 1.0 + 0.25 * self.progress
+            if self.built_at is not None and not self.dismantling:
+                lit += 0.6 * math.exp(-4.0 * (t - self.built_at))
+            tinted = np.minimum(colors * lit, 255) * (1 - cap) + np.array(SNOW, np.float32) * cap
+            grid.blit(on, chars, tinted)
+            if not self.dismantling:
+                # A white flash ripples up the tree as characters land.
+                f = self.fl
+                since = self.build - f["end"]
+                fl = self.landed & (since < 0.07)
+                if fl.any():
+                    k = (1.0 - since[fl] / 0.07)[:, None].astype(np.float32)
+                    fr, fc = f["r"][fl], f["c"][fl]
+                    base = grid.colors[fr, fc]
+                    grid.colors[fr, fc] = base + (np.array(WHITE, np.float32) - base) * 0.7 * k
+                    grid.glow[fr, fc] += base * 0.5 * k
+            for row, w1, t0 in self.hem_flashes:           # a tier locking in
+                k = 1.0 - (t - t0) / 0.6
+                c0, c1 = max(0, int(self.cx - w1 - 2)), min(C, int(self.cx + w1 + 3))
+                for rr in (row - 1, row):
+                    sel = on[rr, c0:c1]
+                    seg = grid.colors[rr, c0:c1]
+                    seg[sel] = seg[sel] + (np.array(WHITE, np.float32) - seg[sel]) * 0.5 * k
+                    grid.glow[rr, c0:c1][sel] += np.array(scale(MINT, 0.35 * k), np.float32)
 
-        # --- lights, tinsel, ornaments
+        # --- lights, tinsel, ornaments (only on parts of the tree that are there)
         prev, cur, fade = self.light_mode()
         for it in self.items:
-            if it.shown_at is None:
+            if it.shown_at is None or not on[it.r, it.c]:
                 continue
             flash = max(0.0, 1 - (t - it.shown_at) / 0.5)
             if it.kind == "tinsel":
@@ -787,25 +1020,19 @@ class Scene:
                 b1, c1 = self._bulb(it, cur)
                 b, col = b0 + (b1 - b0) * fade, mix(c0, c1, fade)
                 col = mix(scale(col, 0.45 + 0.55 * b), WHITE, 0.6 * flash)
-                grid.put(it.r, it.c, "*" if b > 0.93 else "o", col, 0.3 + 0.7 * b + 1.2 * flash, bold=b > 0.5)
+                age = t - it.shown_at
+                ch = "*" if b > 0.93 else "o"
+                if age < 0.3:                             # pop: . -> O -> * -> settle
+                    ch = "." if age < 0.07 else ("O" if age < 0.17 else "*")
+                grid.put(it.r, it.c, ch, col, 0.3 + 0.7 * b + 0.7 * flash, bold=b > 0.5 or age < 0.3)
             else:  # fairy sparkle
                 b = 0.5 + 0.5 * math.sin(t * it.speed + it.phase)
                 if b > 0.35:
                     grid.put(it.r, it.c, "+" if b > 0.9 else ".", scale(it.color, b), 0.35 * b)
 
         for o in self.ornaments:
-            if o.shown_at is not None:
+            if o.shown_at is not None and on[o.r, o.c]:
                 self._draw_ornament(grid, o, t)
-
-        if t < self.comet_until and self.comet_path:
-            i = bisect.bisect_left(self.comet_us, self.comet_u)
-            for k in range(7):
-                j = i - k
-                if 0 <= j < len(self.comet_path):
-                    r, c, _ = self.comet_path[j]
-                    fall = 1 - k / 7
-                    grid.put(r, c, "*" if k == 0 else ("+" if k < 3 else "."),
-                             mix(GOLD, WHITE, fall), 1.4 * fall, bold=k == 0)
 
         # --- presents, snow, star
         for p in self.presents:
@@ -831,18 +1058,13 @@ class Scene:
 
         self._draw_star(grid)
 
-        for q in self.particles:
-            k = q.life / q.max_life
-            ch = "*" if k > 0.6 else ("+" if k > 0.3 else ".")
-            grid.put(int(round(q.y)), int(round(q.x)), ch, scale(q.color, 0.4 + 0.6 * k), 0.9 * k)
-
         for p in self.presents:
             if p.landed_at is None:
                 self._draw_present(grid, p)
 
         # --- warm pool of light on the snow under a lit tree
-        if self.progress > 0:
-            pulse = 0.8 + 0.2 * math.sin(t * 2.0)
+        if self.progress > 0 and self.build > 0:
+            pulse = (0.8 + 0.2 * math.sin(t * 2.0)) * min(1.0, self.build)
             half = int(self.hw[self.fb]) + 4
             g = self.ground
             grid.glow[g - 1:g + 2, max(0, self.cx - half):self.cx + half + 1] += np.array(
@@ -852,15 +1074,170 @@ class Scene:
             a = 1.0 - max(0.0, (t - self.toast_t - 1.2) / 0.6)
             grid.text(1, 2, f" {self.toast_text} ", scale(GOLD, a), 0.5 * a, opaque_spaces=True, bold=True)
 
+    # ================================================================ sprites
+
+    def sprites(self, cell_w: int, cell_h: int) -> Sprites | None:
+        """Everything in motion this frame, as free-moving glyphs (positions in cells)."""
+        t = self.now
+        parts: list[tuple] = []        # (x, y, glyph idx, colors (n,3), glow (n,3))
+
+        def add(x, y, idx, col, glow=None):
+            x = np.atleast_1d(np.asarray(x, np.float32))
+            n = len(x)
+            col = np.broadcast_to(np.asarray(col, np.float32), (n, 3))
+            glow = np.zeros((n, 3), np.float32) if glow is None else np.broadcast_to(
+                np.asarray(glow, np.float32), (n, 3))
+            parts.append((x, np.broadcast_to(np.asarray(y, np.float32), (n,)),
+                          np.broadcast_to(np.asarray(idx, np.intp), (n,)), col, glow))
+
+        self._flight_sprites(add)
+        self._vortex_sprites(add)
+        self._path_sprites(add)
+
+        for q in self.particles:
+            k = q.life / q.max_life
+            ch = "*" if k > 0.6 else ("+" if k > 0.3 else ".")
+            col = scale(q.color, 0.4 + 0.6 * k)
+            add(q.x, q.y, ord(ch) - FIRST + (N_GLYPHS if k > 0.6 else 0), col, scale(col, 0.6 * k))
+
+        if self.built_at is not None and not self.dismantling and t - self.built_at < 1.1:
+            tau = (t - self.built_at) / 1.1                 # shockwave ring as the tree lands
+            rad = 4 + 0.95 * self.C * (1 - (1 - tau) ** 2.2)
+            phi = np.linspace(0, 2 * math.pi, 200, endpoint=False)
+            k = (1 - tau) ** 1.5
+            idx = np.where(np.arange(200) % 5 == 0, ord("*") - FIRST, ord(".") - FIRST)
+            col = np.array(mix(MINT, WHITE, 0.5), np.float32) * k
+            add(self.cx + rad * np.cos(phi), self.fb - self.H * 0.45 + rad * 0.45 * np.sin(phi), idx,
+                col, col * 0.5)
+
+        if not parts:
+            return None
+        xs, ys, idx, cols, glows = (np.concatenate(z) for z in zip(*parts))
+        return Sprites(xs * cell_w, ys * cell_h, idx, cols, glows)
+
+    def _flight_sprites(self, add) -> None:
+        """The tree characters flying in on the vortex (or back out on reset)."""
+        f, s = self.fl, self.fs
+        fly = (s > 0) & (s < 1)
+        if not fly.any():
+            return
+        t = self.now
+        sel = np.nonzero(fly)[0]
+        s = s[sel]
+        rad, th_t, rho0, lift, turns = (f[k][sel] for k in ("rad", "theta", "rho0", "lift", "turns"))
+        r, own, spark = f["r"][sel], f["color"][sel], f["spark"][sel]
+        back = -1.0 if self.dismantling else 1.0             # trail lies where it came from
+
+        def place(sv):
+            e = _smootherstep(sv)
+            th = th_t - self.spin * (1 - e) * turns
+            rho = rho0 + (rad - rho0) * e
+            depth = 0.5 + 0.5 * np.cos(th)
+            bright = 0.22 + 0.78 * depth
+            bright = bright + (1 - bright) * e * e
+            # Rings are tilted toward the viewer (back side higher) for a 3D whirl.
+            y = r - lift * (1 - e) + 0.22 * rho * np.cos(th) * (1 - e)
+            return self.cx + rho * np.sin(th), y, bright, e
+
+        x, y, bright, e = place(s)
+        alpha = np.clip(s / 0.12, 0, 1)
+        if self.dismantling:
+            alpha *= 0.3 + 0.7 * e
+        k = np.clip((s - 0.45) / 0.5, 0, 1)[:, None]          # sparkle -> its own colour
+        a = (bright * alpha)[:, None]
+        col = (spark * (1 - k) * 0.9 + own * k) * a
+        glow = spark * ((1 - k) * 0.16) * a
+        sparkle = _gidx(".+*+")[(f["phase"][sel] + int(t * 14)) % 4] + N_GLYPHS
+        idx = np.where(s < 0.55, sparkle, f["glyph"][sel])
+        add(x, y, idx, col, glow)
+
+        for n, d in enumerate((0.035, 0.07, 0.105)):          # motion-blur trail
+            st = np.clip(s - back * d, 0, 1)
+            tx, ty, tb, _ = place(st)
+            fade = (0.5 - 0.14 * n) * (1 - k[:, 0] * 0.8) * alpha * tb
+            add(tx, ty, ord("." if n else "+") - FIRST, spark * fade[:, None])
+
+    def _vortex_sprites(self, add) -> None:
+        """Wind ribbons whirling round the tree, and the seed of light at its foot."""
+        t = self.now
+        if self.dismantling:
+            alpha = 1.0
+        elif not self.committed:
+            alpha = 0.55 * min(1.0, self.twirl_total / self.COMMIT)
+        elif self.built_at is None:
+            alpha = 1.0
+        else:
+            alpha = max(0.0, 1.0 - (t - self.built_at) / 0.9)
+        if self.twirl_total > 0 and (not self.committed or self.build < 0.25) and not self.dismantling:
+            k = (0.4 + 0.6 * min(1.0, self.twirl_total / self.COMMIT)) if not self.committed \
+                else 1.0 - self.build / 0.25
+            pulse = 0.8 + 0.2 * math.sin(t * 9)
+            sy, sx = self.ground - 3, self.cx
+            add(sx, sy, ord("*") - FIRST + N_GLYPHS, scale(WHITE, k * pulse), scale(GOLD, 2.2 * k * pulse))
+            a = self.vortex_angle * 2.2 + np.arange(6) * (2 * math.pi / 6)
+            rr = 2.5 + 1.5 * min(1.0, self.twirl_total / self.COMMIT)
+            add(sx + rr * 1.75 * np.sin(a), sy - 0.6 + rr * 0.6 * np.cos(a), ord("+") - FIRST,
+                np.array(MINT, np.float32) * k, np.array(MINT, np.float32) * 0.4 * k)
+        if alpha <= 0.01:
+            return
+        rb = self.ribbons
+        v = (rb["v"] - rb["rise"] * t) % 1.0
+        y0, y1 = self.top - 6, self.ground - 2
+        row = y0 + v * (y1 - y0)
+        ri = np.clip(np.round(row).astype(int), 0, self.R - 1)
+        hw = np.maximum(self.hw[ri], 2)
+        rho = hw + rb["extra"] * (1.3 - 0.6 * v)
+        energy = 1.0 + 0.8 * self.vortex_energy
+        for n in range(5):
+            th = rb["phase"] + self.vortex_angle * rb["speed"] - self.spin * n * 0.06 * energy
+            depth = 0.5 + 0.5 * np.cos(th)
+            k = alpha * (0.15 + 0.85 * depth) * (1 - n / 5) * 0.8
+            front = (depth > 0.5) & (np.abs(np.sin(th)) < 0.85)
+            idx = np.where(front, ord("-") - FIRST, ord(".") - FIRST)
+            col = rb["color"] * k[:, None]
+            add(self.cx + rho * np.sin(th), row, idx, col, col * (0.25 if n == 0 else 0.0))
+
+    def _path_sprites(self, add) -> None:
+        """The comet racing down the light string to the newest bulb, and the sweep back
+        up once the tree is fully lit. Interpolated between cells so they glide."""
+        path = self.comet_path
+        if not path:
+            return
+        t = self.now
+        pr = np.array([p[0] for p in path], np.float32)
+        pc = np.array([p[1] for p in path], np.float32)
+        ar = np.arange(len(path), dtype=np.float32)
+
+        def at(fi):
+            fi = np.clip(fi, 0, len(path) - 1)
+            return np.interp(fi, ar, pc), np.interp(fi, ar, pr)
+
+        heads = []
+        if t < self.comet_until and self.built:
+            heads.append((float(np.interp(self.comet_u, self.comet_us, ar)), 1.0, GOLD))
+        if self.sweep_t is not None and t - self.sweep_t < 1.3 and self.built:
+            u = 1.0 - (t - self.sweep_t) / 1.3
+            heads.append((float(np.interp(u, self.comet_us, ar)), -1.0, WHITE))
+        for fi, direction, color in heads:
+            k = np.arange(8, dtype=np.float32)
+            x, y = at(fi - direction * k * 0.7)
+            fall = 1 - k / 8
+            col = np.array([mix(color, WHITE, float(q)) for q in fall], np.float32) * fall[:, None]
+            idx = np.where(k == 0, ord("*") - FIRST + N_GLYPHS, np.where(k < 3, ord("+") - FIRST, ord(".") - FIRST))
+            add(x, y, idx, col, col * 0.8)
+
     def _draw_ornament(self, grid: Grid, o: Ornament, t: float) -> None:
         age = t - o.shown_at
         flash = max(0.0, 1 - age / 0.5)
-        if age < 0.15:
-            grid.put(o.r, o.c, ".", WHITE, 1.0)
+        if age < 0.07:                                       # drops in from above
+            grid.put(o.r - 2, o.c, ".", WHITE, 1.0)
+            return
+        if age < 0.14:
+            grid.put(o.r - 1, o.c, "o", mix(o.color, WHITE, 0.6), 1.0, bold=True)
             return
         glint = ((t + o.phase) % o.period) < 0.18
         if o.kind == "bauble":
-            swing = math.sin(t * 1.3 + o.phase)
+            swing = math.sin(t * 1.3 + o.phase) if age > 0.8 else math.sin(age * 22)
             hook = "/" if swing > 0.6 else ("\\" if swing < -0.6 else "'")
             grid.put(o.r - 1, o.c, hook, scale(GOLD_DIM, 0.9))
             grid.put(o.r, o.c - 1, "(", scale(o.color, 0.55))

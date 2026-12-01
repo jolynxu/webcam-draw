@@ -1,22 +1,22 @@
 """ASCII Christmas tree you decorate with hand gestures.
 
 Two windows: "Webcam" shows the camera with the tracked hands drawn on it, and
-"ASCII Christmas" shows the tree as coloured ASCII art on black.
+"ASCII Christmas" starts black. Twirl a finger and the tree swirls into existence.
 
 Gestures
 --------
-  Twirl your index finger in circles  -> string up lights and decorations
+  Twirl your index finger in circles  -> the tree swirls in, then lights cascade down it
   Clap                                -> pop a glowing star on top
   Wave / move your hand               -> presents drop under the tree
   Open palm                           -> make it snow
-  Fist, held ~1 s                     -> reset to a bare tree
+  Fist, held ~1 s                     -> the tree swirls away (reset)
 
 Keys
 ----
   q / Esc   quit
   r         reset
   s         save a screenshot to ./screenshots/
-  l x p n   lights +25% / star / present / snow on-off (no gestures needed)
+  l x p n   twirl +25% (grows the tree, then lights) / star / present / snow on-off
 """
 
 from __future__ import annotations
@@ -60,7 +60,7 @@ HAND_CONNECTIONS = (
 )
 SCENE_WINDOW = "ASCII Christmas"
 WEBCAM_WINDOW = "Webcam"
-HELP = "twirl finger: lights   clap: star   wave: presents   open palm: snow   fist: reset   |   [r]eset [s]ave [q]uit"
+HELP = "twirl finger: grow tree, then lights   clap: star   wave: presents   open palm: snow   fist: reset   |   [r]eset [s]ave [q]uit"
 
 
 def ensure_model() -> Path:
@@ -122,11 +122,13 @@ def draw_status(grid: Grid, scene: Scene, hands: list[Hand], fist_left: float | 
     r = grid.rows - 1
     grid.text(r, 0, " " * grid.cols, (0, 0, 0), opaque_spaces=True)
     if fist_left is not None:
-        text = f"keep holding your fist to reset the tree... {fist_left:.1f}s"
+        text = f"keep holding your fist to clear the tree... {fist_left:.1f}s"
         grid.text(r, 1, text, rgb(255, 120, 120))
         return
     gesture = " / ".join(sorted({POSE_HINT[h.pose] for h in hands})) or "show your hands"
-    text = (f"lights [{bar(scene.progress)}]  snow [{bar(scene.snow_level)}]  "
+    stage = (f"tree [{bar(scene.build)}]" if scene.build < 1 or scene.dismantling
+             else f"lights [{bar(scene.progress)}]")
+    text = (f"{stage}  snow [{bar(scene.snow_level)}]  "
             f"presents {len(scene.presents)}/{scene.MAX_PRESENTS} [{bar(motion_level, 5)}]  |  {gesture}")
     grid.text(r, 1, text[: grid.cols - 2], rgb(215, 215, 215))
     grid.text(r - 1, 0, " " * grid.cols, (0, 0, 0), opaque_spaces=True)
@@ -212,7 +214,7 @@ def main() -> None:
             seen.add(hand.key)
             gain = twirls.setdefault(hand.key, TwirlDetector()).update(now, hand)
             if gain:
-                scene.add_lights(gain)
+                scene.add_twirl(gain, twirls[hand.key].direction)
         for key, det in twirls.items():
             if key not in seen:
                 det.reset()
@@ -223,14 +225,13 @@ def main() -> None:
         if any(hd.pose == "open" for hd in hands):
             scene.snow(dt)
         if fist_hold.update(now, bool(hands) and all(hd.pose == "fist" for hd in hands)):
-            scene.reset()
-            scene.toast("tree reset")
+            scene.dismantle()
 
         scene.update(now)
         scene.draw(grid)
         draw_hands(grid, hands, twirls, sx, sy)
         draw_status(grid, scene, hands, fist_hold.remaining(now), motion.level)
-        out = compose(atlas, grid)
+        out = compose(atlas, grid, sprites=scene.sprites(cw, ch))
         apply_sway(out, *scene.sway(cw, ch))
         cam = draw_webcam_overlay(frame, result, hands, twirls)
 
@@ -240,10 +241,9 @@ def main() -> None:
         if key in (ord("q"), 27):
             break
         if key == ord("r"):
-            scene.reset()
-            scene.toast("tree reset")
+            scene.dismantle()
         elif key == ord("l"):
-            scene.add_lights(0.25)
+            scene.add_twirl(0.25)
         elif key == ord("x"):
             scene.pop_star()
         elif key == ord("p"):

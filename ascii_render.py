@@ -1,7 +1,9 @@
-"""Character-grid rendering: glyph atlas, glow and tree sway, on a black background."""
+"""Character-grid rendering: glyph atlas, free-moving glyph sprites, glow and tree sway,
+on a black background."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -146,20 +148,90 @@ class GlyphAtlas:
         return cv2.multiply(cv2.merge([g, g, g]), col)
 
 
-def compose(atlas: GlyphAtlas, grid: Grid, glow_strength: float = 1.0) -> np.ndarray:
-    """Render the grid on black (empty cells are glyph 0 / colour 0) and add glow."""
+@dataclass
+class Sprites:
+    """Glyphs at free pixel positions (not snapped to the grid), blended additively.
+    xs/ys: top-left pixel of each glyph; idx: atlas index (+ N_GLYPHS for bold);
+    colors/glow: (N, 3) BGR."""
+    xs: np.ndarray
+    ys: np.ndarray
+    idx: np.ndarray
+    colors: np.ndarray
+    glow: np.ndarray
+
+    def __len__(self) -> int:
+        return len(self.xs)
+
+
+def render_sprites(img: np.ndarray, atlas: GlyphAtlas, sp: Sprites) -> None:
+    """Add every sprite's glyph into img (float32, in place) with one bincount."""
+    H, W = img.shape[:2]
+    h, w = atlas.h, atlas.w
+    x0 = np.round(sp.xs).astype(np.intp)
+    y0 = np.round(sp.ys).astype(np.intp)
+    keep = (x0 > -w) & (x0 < W) & (y0 > -h) & (y0 < H) & (sp.colors.max(axis=1) > 1.0)
+    if not keep.any():
+        return
+    x0, y0, idx, col = x0[keep], y0[keep], sp.idx[keep], sp.colors[keep]
+    bx0, by0 = max(0, int(x0.min())), max(0, int(y0.min()))
+    bx1, by1 = min(W, int(x0.max()) + w), min(H, int(y0.max()) + h)
+    bw, bh = bx1 - bx0, by1 - by0
+    tiles = atlas.tiles[idx]                                          # (N, h, w)
+    yy = (y0 - by0)[:, None, None] + np.arange(h)[None, :, None]
+    xx = (x0 - bx0)[:, None, None] + np.arange(w)[None, None, :]
+    valid = (tiles > 0.02) & (yy >= 0) & (yy < bh) & (xx >= 0) & (xx < bw)
+    n = np.broadcast_to(np.arange(len(idx))[:, None, None], tiles.shape)[valid]
+    flat = ((yy * bw + xx) * 3)[valid]
+    a = tiles[valid]
+    weights = (a[:, None] * col[n]).ravel()
+    flat3 = (flat[:, None] + np.arange(3)).ravel()
+    acc = np.bincount(flat3, weights, minlength=bw * bh * 3).astype(np.float32)
+    img[by0:by1, bx0:bx1] += acc.reshape(bh, bw, 3)
+
+
+def _sprite_glow(sp: Sprites, atlas: GlyphAtlas, shape) -> np.ndarray | None:
+    """Splat sprite glow into a 1/4-resolution buffer (the glow pass's working size)."""
+    H4, W4 = shape
+    lit = sp.glow.max(axis=1) > 0.5
+    if not lit.any():
+        return None
+    gx = ((sp.xs[lit] + atlas.w / 2) // 4).astype(np.intp)
+    gy = ((sp.ys[lit] + atlas.h / 2) // 4).astype(np.intp)
+    ok = (gx >= 0) & (gx < W4) & (gy >= 0) & (gy < H4)
+    if not ok.any():
+        return None
+    flat3 = ((gy[ok] * W4 + gx[ok]) * 3)[:, None] + np.arange(3)
+    # One 1/4-res pixel stands in for a whole cell (w*h/16 pixels at that scale).
+    weights = (sp.glow[lit][ok] * (atlas.w * atlas.h / 16)).ravel()
+    acc = np.bincount(flat3.ravel(), weights, minlength=H4 * W4 * 3)
+    return acc.astype(np.float32).reshape(H4, W4, 3)
+
+
+def compose(atlas: GlyphAtlas, grid: Grid, glow_strength: float = 1.0,
+            sprites: Sprites | None = None) -> np.ndarray:
+    """Render the grid on black (empty cells are glyph 0 / colour 0), add the sprites
+    and the glow."""
     img = atlas.render(grid.chars, grid.colors, grid.bold)
-    _add_glow(img, grid.glow, glow_strength)
+    extra = None
+    if sprites is not None and len(sprites):
+        H, W = img.shape[:2]
+        render_sprites(img, atlas, sprites)
+        extra = _sprite_glow(sprites, atlas, (H // 4, W // 4))
+    _add_glow(img, grid.glow, glow_strength, extra)
     return cv2.convertScaleAbs(img)        # saturating float -> uint8 (values are >= 0)
 
 
-def _add_glow(img: np.ndarray, glow: np.ndarray, strength: float) -> None:
+def _add_glow(img: np.ndarray, glow: np.ndarray, strength: float,
+              extra: np.ndarray | None = None) -> None:
     """Bloom in three radii. The wide halos are blurred at reduced resolution, which
-    looks the same (they are smooth anyway) and is much cheaper."""
-    if not glow.any():
+    looks the same (they are smooth anyway) and is much cheaper. `extra` is more glow
+    already at 1/4 resolution (from sprites)."""
+    if not glow.any() and extra is None:
         return
     H, W = img.shape[:2]
     q = cv2.resize(glow, (W // 4, H // 4), interpolation=cv2.INTER_NEAREST)     # 1/4 res
+    if extra is not None:
+        q += extra
     tight = cv2.GaussianBlur(q, (0, 0), 1.4)
     e = cv2.resize(q, (W // 16, H // 16), interpolation=cv2.INTER_AREA)          # 1/16 res
     wide = cv2.resize(cv2.GaussianBlur(e, (0, 0), 1.25), (W // 4, H // 4), interpolation=cv2.INTER_LINEAR)

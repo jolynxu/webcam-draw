@@ -5,8 +5,10 @@ Decorate an ASCII-art Christmas tree with hand gestures. It uses MediaPipe hand 
 It opens two windows side by side:
 
 - **Webcam**: your camera with the tracked hand skeleton, the current gesture and the twirl trail
-- **ASCII Christmas**: the tree, lights, star, presents and snow as coloured ASCII art in a night
-  scene with a crescent moon, twinkling stars, shooting stars and snowy hills with little pines
+- **ASCII Christmas**: starts black. Twirl a finger and the tree swirls into existence: its
+  characters whirl in on a vortex and land from the ground up, while a night scene (crescent
+  moon, twinkling stars, shooting stars, snowy hills with little pines) fades in around it.
+  Keep twirling and the lights cascade down from the top.
 
 The art is drawn with a real monospace font (Menlo on macOS, else SF Mono or DejaVu Sans Mono)
 through Pillow. If none of those fonts exists, it falls back to OpenCV's built-in font.
@@ -26,16 +28,22 @@ On macOS, give your terminal camera access in System Settings → Privacy & Secu
 
 | Gesture | Effect |
 |---|---|
-| Twirl your index finger in circles | Lights and tinsel wind around the tree from the top down, then ornaments appear (~3 circles to fully light it) |
-| Clap | A glowing star pops onto the top with a burst of sparkles |
-| Wave / move your hand | Presents drop in and land under the tree |
+| Twirl your index finger in circles | About half a circle sets the tree swirling into existence (~2.5 s, in the direction you twirl). Once it stands, keep twirling: lights, tinsel and ornaments cascade down from the top (~3 circles to fully light it) |
+| Clap | A glowing star pops onto the top with a burst of sparkles (once the tree stands) |
+| Wave / move your hand | Presents drop in and land under the tree (once the tree stands) |
 | Open palm | It starts snowing; snow piles up on the ground, the branches and the presents |
-| Fist, held ~1 s | Reset to a bare tree |
+| Fist, held ~1 s | The tree swirls back up and away, and the screen goes black again |
 
 Effects build up and stay until you reset.
 
 ## Animations
 
+- The tree forms from a whirlwind: every character flies in on its own spiral, as a glyph that
+  moves pixel by pixel instead of hopping between cells. Rows land as spinning rings from the
+  ground up, each tier flashes as it locks in, and the finished tree lands with a shockwave and a
+  little wobble.
+- The lights follow from the top down: each bulb pops with a few sparks, and ornaments drop onto
+  their branches just behind them. When it's fully lit, a sparkle sweeps back up the string.
 - The tree sways gently, more in the wind while it's snowing.
 - Once lit, the lights cycle every ~12 s between twinkle, chase, alternate and a rainbow wave.
 - While you twirl, a spark races along the light string to each newly lit bulb.
@@ -50,7 +58,7 @@ Keys work with either window focused. Closing either window quits.
 
 `q`/`Esc` quit · `r` reset · `s` save both windows to `screenshots/`
 
-Without gestures: `l` lights +25% · `x` star · `p` present · `n` snow on/off
+Without gestures: `l` twirl +25% (the first press grows the tree, later ones add lights) · `x` star · `p` present · `n` snow on/off
 
 Options:
 
@@ -65,4 +73,4 @@ Options:
 - `webcam_draw.py`: camera, hand tracking, the two windows and the main loop
 - `gestures.py`: hand poses plus twirl, clap, motion and hold detection
 - `xmas_scene.py`: the scenery, tree, lights, ornaments, star, presents, snow and their animations
-- `ascii_render.py`: the font glyph atlas, grid rendering, the glow and the tree sway
+- `ascii_render.py`: the font glyph atlas, grid rendering, free-moving glyph sprites, the glow and the tree sway

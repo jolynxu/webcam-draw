@@ -32,7 +32,7 @@ import numpy as np
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
 
-from ascii_render import GlyphAtlas, Grid, compose
+from ascii_render import GlyphAtlas, Grid, apply_sway, compose
 from gestures import ClapDetector, Hand, HoldTimer, MotionMeter, TwirlDetector, hands_from_result
 from xmas_scene import GOLD, SNOW, Scene, rgb, scale
 
@@ -72,19 +72,20 @@ def ensure_model() -> Path:
 
 
 def draw_hands(grid: Grid, hands: list[Hand], twirls: dict[str, TwirlDetector],
-               cw: int, ch: int) -> None:
+               sx: float, sy: float) -> None:
+    """Hand markers on the scene grid; (sx, sy) map webcam pixels to grid cells."""
     for hand in hands:
         if hand.pose == "point":
             det = twirls.get(hand.key)
             trail = det.trail[-24:] if det else []
             for i, (x, y) in enumerate(trail):
                 k = (i + 1) / len(trail)
-                grid.put(int(y // ch), int(x // cw), ".", scale(GOLD, 0.3 + 0.6 * k), 0.2 * k)
-            grid.put(int(hand.tip[1] // ch), int(hand.tip[0] // cw), "+", GOLD, 0.7)
+                grid.put(int(y * sy), int(x * sx), ".", scale(GOLD, 0.3 + 0.6 * k), 0.2 * k)
+            grid.put(int(hand.tip[1] * sy), int(hand.tip[0] * sx), "+", GOLD, 0.7, bold=True)
         else:
             sym, col = {"open": ("*", SNOW), "fist": ("X", rgb(255, 80, 80))}.get(
                 hand.pose, ("o", rgb(190, 190, 190)))
-            grid.put(int(hand.palm[1] // ch), int(hand.palm[0] // cw), sym, col, 0.5)
+            grid.put(int(hand.palm[1] * sy), int(hand.palm[0] * sx), sym, col, 0.5, bold=True)
 
 
 def draw_webcam_overlay(frame: np.ndarray, result, hands: list[Hand],
@@ -128,6 +129,7 @@ def draw_status(grid: Grid, scene: Scene, hands: list[Hand], fist_left: float | 
     text = (f"lights [{bar(scene.progress)}]  snow [{bar(scene.snow_level)}]  "
             f"presents {len(scene.presents)}/{scene.MAX_PRESENTS} [{bar(motion_level, 5)}]  |  {gesture}")
     grid.text(r, 1, text[: grid.cols - 2], rgb(215, 215, 215))
+    grid.text(r - 1, 0, " " * grid.cols, (0, 0, 0), opaque_spaces=True)
     grid.text(r - 1, 1, HELP[: grid.cols - 2], rgb(120, 130, 150))
 
 
@@ -136,8 +138,11 @@ def main() -> None:
     parser.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
-    parser.add_argument("--cell", type=int, nargs=2, default=(10, 18), metavar=("W", "H"),
-                        help="character cell size in pixels (default 10 18)")
+    parser.add_argument("--scene-size", type=int, nargs=2, default=(1600, 900), metavar=("W", "H"),
+                        help="ASCII window size in pixels (default 1600 900)")
+    parser.add_argument("--cell", type=int, nargs=2, default=(8, 14), metavar=("W", "H"),
+                        help="character cell size in pixels; smaller = more detail (default 8 14)")
+    parser.add_argument("--font", help="path to a monospace .ttf/.ttc font (default: Menlo / SF Mono / DejaVu)")
     args = parser.parse_args()
 
     options = vision.HandLandmarkerOptions(
@@ -160,10 +165,12 @@ def main() -> None:
             "terminal in System Settings > Privacy & Security > Camera."
         )
 
+    h, w = frame.shape[:2]
     cw, ch = args.cell
-    rows, cols = frame.shape[0] // ch, frame.shape[1] // cw
-    h, w = rows * ch, cols * cw            # crop so pixels map exactly onto the grid
-    atlas = GlyphAtlas(cw, ch)
+    rows, cols = args.scene_size[1] // ch, args.scene_size[0] // cw
+    sx, sy = cols / w, rows / h            # webcam pixels -> scene cells
+    atlas = GlyphAtlas(cw, ch, args.font)
+    print(f"Scene: {cols}x{rows} characters, font: {atlas.font_name}")
     scene = Scene(rows, cols)
     grid = Grid(rows, cols)
 
@@ -177,7 +184,7 @@ def main() -> None:
     cv2.namedWindow(WEBCAM_WINDOW, cv2.WINDOW_NORMAL)
     cv2.namedWindow(SCENE_WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WEBCAM_WINDOW, w // 2, h // 2)
-    cv2.resizeWindow(SCENE_WINDOW, w, h)
+    cv2.resizeWindow(SCENE_WINDOW, cols * cw, rows * ch)
     cv2.moveWindow(WEBCAM_WINDOW, 0, 40)
     cv2.moveWindow(SCENE_WINDOW, w // 2 + 10, 40)
 
@@ -185,7 +192,7 @@ def main() -> None:
         ok, frame = cap.read()
         if not ok:
             break
-        frame = cv2.flip(frame, 1)[:h, :w]   # mirror so movement feels natural
+        frame = cv2.flip(frame, 1)   # mirror so movement feels natural
 
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         ts = int((time.monotonic() - start) * 1000)
@@ -212,7 +219,7 @@ def main() -> None:
         if clap.update(now, hands):
             scene.pop_star()
         for x in motion.update(now, dt, hands):
-            scene.spawn_present(x / cw)
+            scene.spawn_present(x * sx)
         if any(hd.pose == "open" for hd in hands):
             scene.snow(dt)
         if fist_hold.update(now, bool(hands) and all(hd.pose == "fist" for hd in hands)):
@@ -221,9 +228,10 @@ def main() -> None:
 
         scene.update(now)
         scene.draw(grid)
-        draw_hands(grid, hands, twirls, cw, ch)
+        draw_hands(grid, hands, twirls, sx, sy)
         draw_status(grid, scene, hands, fist_hold.remaining(now), motion.level)
         out = compose(atlas, grid)
+        apply_sway(out, *scene.sway(cw, ch))
         cam = draw_webcam_overlay(frame, result, hands, twirls)
 
         cv2.imshow(SCENE_WINDOW, out)

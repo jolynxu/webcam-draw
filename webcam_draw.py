@@ -1,7 +1,9 @@
 """ASCII Christmas tree you decorate with hand gestures.
 
 Two windows: "Webcam" shows the camera with the tracked hands drawn on it, and
-"ASCII Christmas" starts black. Twirl a finger and the tree swirls into existence.
+"ASCII Christmas" starts black. Twirl a finger and the tree swirls into existence. The
+scene is seen from slightly above; move a hand towards an edge of the webcam picture and
+the camera gently orbits that way.
 
 Gestures
 --------
@@ -10,6 +12,7 @@ Gestures
   Snap your fingers                   -> a present pops in and drops under the tree
   Open palm                           -> make it snow
   Fist, held ~1 s                     -> the tree swirls away (reset)
+  Hand near an edge of the picture    -> the camera looks around
 
 Keys
 ----
@@ -17,6 +20,7 @@ Keys
   r         reset
   s         save a screenshot to ./screenshots/
   m         sound on/off
+  c         camera look-around on/off
   l x p n   twirl +25% (grows the tree, then lights) / star / present / snow on-off
 """
 
@@ -29,15 +33,16 @@ from pathlib import Path
 
 import cv2
 import mediapipe as mp
-import numpy as np
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
 
-from ascii_render import GlyphAtlas, Grid, apply_sway, compose
-from sfx import Sfx
+from ascii_render import GlyphAtlas, Grid, compose, merge_sprites
+from camera import edge_target
 from gestures import ClapDetector, Hand, HoldTimer, SnapDetector, TwirlDetector, hands_from_result
+from hand_overlay import HandOverlay, cursor_sprites
+from sfx import Sfx
 from window_fit import WindowSizer, fit
-from xmas_scene import GOLD, SNOW, Scene, rgb, scale
+from xmas_scene import Scene, rgb
 
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
@@ -53,17 +58,10 @@ POSE_HINT = {
     "fist": "fist - hold to reset",
     "other": "hand - snap for a present",
 }
-HAND_CONNECTIONS = (
-    (0, 1), (1, 2), (2, 3), (3, 4),            # thumb
-    (0, 5), (5, 6), (6, 7), (7, 8),            # index
-    (5, 9), (9, 10), (10, 11), (11, 12),       # middle
-    (9, 13), (13, 14), (14, 15), (15, 16),     # ring
-    (13, 17), (17, 18), (18, 19), (19, 20),    # pinky
-    (0, 17),
-)
 SCENE_WINDOW = "ASCII Christmas"
 WEBCAM_WINDOW = "Webcam"
-HELP = "twirl finger: grow tree, then lights   clap: star   snap: present   open palm: snow   fist: reset   |   [r]eset [m]ute [s]ave [q]uit"
+HELP = ("twirl finger: grow tree, then lights   clap: star   snap: present   open palm: snow   fist: reset   "
+        "hand to an edge: look around   |   [r]eset [c]amera [m]ute [s]ave [q]uit")
 
 
 def ensure_model() -> Path:
@@ -74,53 +72,6 @@ def ensure_model() -> Path:
     return MODEL_PATH
 
 
-def draw_hands(grid: Grid, hands: list[Hand], twirls: dict[str, TwirlDetector],
-               sx: float, sy: float) -> None:
-    """Hand markers on the scene grid; (sx, sy) map webcam pixels to grid cells."""
-    for hand in hands:
-        if hand.pose == "point":
-            det = twirls.get(hand.key)
-            trail = det.trail[-24:] if det else []
-            for i, (x, y) in enumerate(trail):
-                k = (i + 1) / len(trail)
-                grid.put(int(y * sy), int(x * sx), ".", scale(GOLD, 0.3 + 0.6 * k), 0.2 * k)
-            grid.put(int(hand.tip[1] * sy), int(hand.tip[0] * sx), "+", GOLD, 0.7, bold=True)
-        else:
-            sym, col = {"open": ("*", SNOW), "fist": ("X", rgb(255, 80, 80))}.get(
-                hand.pose, ("o", rgb(190, 190, 190)))
-            grid.put(int(hand.palm[1] * sy), int(hand.palm[0] * sx), sym, col, 0.5, bold=True)
-
-
-def draw_webcam_overlay(frame: np.ndarray, result, hands: list[Hand],
-                        twirls: dict[str, TwirlDetector], snaps: dict[str, SnapDetector],
-                        snapped: dict[str, float], now: float) -> np.ndarray:
-    """Camera frame with each hand's skeleton, pose label and twirl trail."""
-    out = frame.copy()
-    h, w = out.shape[:2]
-    for lm, hand in zip(result.hand_landmarks, hands):
-        pts = [(int(p.x * w), int(p.y * h)) for p in lm]
-        for a, b in HAND_CONNECTIONS:
-            cv2.line(out, pts[a], pts[b], (230, 230, 230), 2, cv2.LINE_AA)
-        for p in pts:
-            cv2.circle(out, p, 4, (60, 200, 60), -1, cv2.LINE_AA)
-        det = twirls.get(hand.key)
-        if hand.pose == "point" and det and len(det.trail) > 1:
-            trail = np.array(det.trail, np.int32).reshape(-1, 1, 2)
-            cv2.polylines(out, [trail], False, GOLD, 3, cv2.LINE_AA)
-        label = POSE_HINT[hand.pose]
-        snap = snaps.get(hand.key)
-        if now - snapped.get(hand.key, -10.0) < 0.6:
-            label = "* SNAP! *"
-        elif snap and snap.armed:
-            label = "ready... snap!"
-        (tw, th), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1)
-        x = max(0, min(w - tw - 8, int(hand.wrist[0]) - tw // 2))
-        y = min(h - base - 6, int(hand.wrist[1]) + 30)
-        cv2.rectangle(out, (x - 4, y - th - 6), (x + tw + 4, y + base + 2), (20, 20, 20), -1)
-        cv2.putText(out, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, GOLD, 1, cv2.LINE_AA)
-    return out
-
-
 def bar(v: float, n: int = 10) -> str:
     k = int(round(max(0.0, min(1.0, v)) * n))
     return "#" * k + "-" * (n - k)
@@ -128,7 +79,8 @@ def bar(v: float, n: int = 10) -> str:
 
 def draw_status(grid: Grid, scene: Scene, hands: list[Hand], fist_left: float | None) -> None:
     r = grid.rows - 1
-    grid.text(r, 0, " " * grid.cols, (0, 0, 0), opaque_spaces=True)
+    black = (2.0, 2.0, 2.0)
+    grid.text(r, 0, " " * grid.cols, (0, 0, 0), opaque_spaces=True, bg=black)
     if fist_left is not None:
         text = f"keep holding your fist to clear the tree... {fist_left:.1f}s"
         grid.text(r, 1, text, rgb(255, 120, 120))
@@ -139,7 +91,7 @@ def draw_status(grid: Grid, scene: Scene, hands: list[Hand], fist_left: float | 
     text = (f"{stage}  snow [{bar(scene.snow_level)}]  "
             f"presents {len(scene.presents)}/{scene.MAX_PRESENTS}  |  {gesture}")
     grid.text(r, 1, text[: grid.cols - 2], rgb(215, 215, 215))
-    grid.text(r - 1, 0, " " * grid.cols, (0, 0, 0), opaque_spaces=True)
+    grid.text(r - 1, 0, " " * grid.cols, (0, 0, 0), opaque_spaces=True, bg=black)
     grid.text(r - 1, 1, HELP[: grid.cols - 2], rgb(120, 130, 150))
 
 
@@ -194,6 +146,8 @@ def main() -> None:
     snaps: dict[str, SnapDetector] = {}
     snapped: dict[str, float] = {}      # when each hand last snapped (for the webcam label)
     sizer = WindowSizer()
+    overlay = HandOverlay()
+    steering = True                      # hands near the edges move the camera
     fist_hold = HoldTimer(1.2)
     start = prev = time.monotonic()
     last_ts = -1
@@ -258,17 +212,23 @@ def main() -> None:
             scene.snow(dt)
         if fist_hold.update(now, bool(hands) and all(hd.pose == "fist" for hd in hands)):
             scene.dismantle()
+        steer = edge_target([hd.palm for hd in hands], w, h) if steering else (0.0, 0.0)
+        scene.set_camera_target(*steer)
 
         scene.update(now)
         for name, kw in scene.drain_events():
             sfx.handle(name, kw)
         sfx.set_wind(scene.snow_level)
         scene.draw(grid)
-        draw_hands(grid, hands, twirls, sx, sy)
-        draw_status(grid, scene, hands, fist_hold.remaining(now))
-        out = compose(atlas, grid, sprites=scene.sprites(cw, ch))
-        apply_sway(out, *scene.sway(cw, ch))
-        cam = draw_webcam_overlay(frame, result, hands, twirls, snaps, snapped, now)
+        fist_left = fist_hold.remaining(now)
+        draw_status(grid, scene, hands, fist_left)
+        sprites = merge_sprites(scene.sprites(cw, ch), cursor_sprites(hands, twirls, sx, sy, now, cw, ch))
+        out = compose(atlas, grid, sprites=sprites, under=scene.backdrop(atlas), sway=scene.sway(cw, ch))
+        building = scene.build < 1 or scene.dismantling
+        cam = overlay.draw(frame, result, hands, twirls, snaps, snapped, now,
+                           fist_progress=None if fist_left is None else 1 - fist_left / fist_hold.duration,
+                           progress=scene.build if building else scene.progress,
+                           progress_label="tree" if building else "lights", steer=steer)
 
         cv2.imshow(SCENE_WINDOW, fit(out, sizer.content_size(SCENE_WINDOW)))
         cv2.imshow(WEBCAM_WINDOW, fit(cam, sizer.content_size(WEBCAM_WINDOW)))
@@ -285,6 +245,9 @@ def main() -> None:
             scene.spawn_present(scene.rng.uniform(0, cols))
         elif key == ord("n"):
             scene.toggle_snow()
+        elif key == ord("c"):
+            steering = not steering
+            scene.toast("camera look-around on" if steering else "camera fixed")
         elif key == ord("m"):
             scene.toast("sound off" if sfx.toggle_mute() else "sound on")
         elif key == ord("s"):

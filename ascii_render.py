@@ -37,6 +37,7 @@ class Grid:
         self.bg = np.zeros((rows, cols, 3), np.float32)        # BGR cell background
         self.bold = np.zeros((rows, cols), bool)
         self.occupied = np.zeros((rows, cols), bool)
+        self.bgmask = np.zeros((rows, cols), bool)            # cells with their own background
         self.has_bg = False
 
     def clear(self) -> None:
@@ -45,6 +46,7 @@ class Grid:
         self.glow.fill(0)
         if self.has_bg:
             self.bg.fill(0)
+            self.bgmask.fill(False)
             self.has_bg = False
         self.bold.fill(False)
         self.occupied.fill(False)
@@ -60,13 +62,14 @@ class Grid:
                 self.glow[r, c] = (color[0] * glow, color[1] * glow, color[2] * glow)
             if bg is not None:               # otherwise the glyph sits on what's there
                 self.bg[r, c] = bg
+                self.bgmask[r, c] = True
                 self.has_bg = True
 
     def text(self, r: int, c: int, s: str, color, glow: float = 0.0,
-             opaque_spaces: bool = False, bold: bool = False) -> None:
+             opaque_spaces: bool = False, bold: bool = False, bg=None) -> None:
         for i, ch in enumerate(s):
             if ch != " " or opaque_spaces:
-                self.put(r, c + i, ch, color, glow, bold)
+                self.put(r, c + i, ch, color, glow, bold, bg)
 
     def blit(self, mask: np.ndarray, chars: np.ndarray, colors: np.ndarray,
              bold: np.ndarray | None = None, bg: np.ndarray | None = None) -> None:
@@ -76,6 +79,7 @@ class Grid:
         self.bold[mask] = bold[mask] if bold is not None else False
         if bg is not None:
             self.bg[mask] = bg[mask]
+            self.bgmask |= mask
             self.has_bg = True
         self.occupied |= mask
 
@@ -152,9 +156,12 @@ class GlyphAtlas:
         self.tiles = np.concatenate([regular, bold])        # index + N_GLYPHS = bold
 
     def render(self, chars: np.ndarray, colors: np.ndarray, bold: np.ndarray | None = None,
-               bg: np.ndarray | None = None) -> np.ndarray:
+               bg: np.ndarray | None = None, bgmask: np.ndarray | None = None,
+               under: np.ndarray | None = None) -> np.ndarray:
         """chars (R,C) + colors (R,C,3) [+ bold (R,C)] [+ cell backgrounds (R,C,3)]
-        -> float32 image (R*h, C*w, 3). Glyphs are drawn over their background."""
+        -> float32 image (R*h, C*w, 3). Glyphs are drawn over their background. With an
+        `under` image (a backdrop the size of the output), cells without a background of
+        their own (`bgmask` False) show it behind their glyph instead of black."""
         rows, cols = chars.shape
         idx = chars.astype(np.intp)
         if bold is not None:
@@ -163,10 +170,24 @@ class GlyphAtlas:
         size = (cols * self.w, rows * self.h)
         col = cv2.resize(colors, size, interpolation=cv2.INTER_NEAREST)
         g3 = cv2.merge([g, g, g])
-        if bg is None:
-            return cv2.multiply(g3, col)
-        back = cv2.resize(bg, size, interpolation=cv2.INTER_NEAREST)
-        return cv2.add(cv2.multiply(g3, cv2.subtract(col, back)), back)   # back*(1-g) + col*g
+        if under is not None:
+            back = under.copy()
+            if bg is not None and bgmask is not None and bgmask.any():
+                m = cv2.resize(bgmask.view(np.uint8), size, interpolation=cv2.INTER_NEAREST)
+                cv2.copyTo(cv2.resize(bg, size, interpolation=cv2.INTER_NEAREST), m, back)
+        elif bg is not None:
+            back = cv2.resize(bg, size, interpolation=cv2.INTER_NEAREST)
+        else:
+            return cv2.multiply(g3, col, dst=col)
+        cv2.subtract(col, back, dst=col)                   # back*(1-g) + col*g, in place
+        cv2.multiply(g3, col, dst=col)
+        return cv2.add(col, back, dst=back)
+
+
+def cell_view(img: np.ndarray, rows: int, cols: int, h: int, w: int) -> np.ndarray:
+    """A (rows, cols, h, w[, 3]) view of an image made of character cells."""
+    v = img.reshape(rows, h, cols, w, *img.shape[2:])
+    return v.swapaxes(1, 2)
 
 
 @dataclass
@@ -185,8 +206,24 @@ class Sprites:
         return len(self.xs)
 
 
-def render_sprites(img: np.ndarray, atlas: GlyphAtlas, sp: Sprites) -> None:
-    """Add every sprite's glyph into img (float32, in place) with one bincount."""
+def merge_sprites(*parts: Sprites | None) -> Sprites | None:
+    parts = [p for p in parts if p is not None and len(p)]
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return parts[0]
+    bg = None
+    if any(p.bg is not None for p in parts):
+        bg = np.concatenate([p.bg if p.bg is not None else np.zeros((len(p), 3), np.float32) for p in parts])
+    return Sprites(np.concatenate([p.xs for p in parts]), np.concatenate([p.ys for p in parts]),
+                   np.concatenate([p.idx for p in parts]), np.concatenate([p.colors for p in parts]),
+                   np.concatenate([p.glow for p in parts]), bg)
+
+
+def render_sprites(img: np.ndarray, atlas: GlyphAtlas, sp: Sprites, cov: np.ndarray | None = None) -> None:
+    """Draw every sprite into img (float32, in place). Plain glyphs are added (light on
+    light), with one bincount; sprites with a background are solid and replace what's
+    under them (and mark it covered in `cov`)."""
     H, W = img.shape[:2]
     h, w = atlas.h, atlas.w
     x0 = np.round(sp.xs).astype(np.intp)
@@ -204,16 +241,25 @@ def render_sprites(img: np.ndarray, atlas: GlyphAtlas, sp: Sprites) -> None:
     tiles = atlas.tiles[idx]                                          # (N, h, w)
     yy = (y0 - by0)[:, None, None] + np.arange(h)[None, :, None]
     xx = (x0 - bx0)[:, None, None] + np.arange(w)[None, None, :]
-    # Sprites with a background fill their whole cell; others only where the glyph is.
-    valid = ((tiles > 0.02) | has_bg[:, None, None]) & (yy >= 0) & (yy < bh) & (xx >= 0) & (xx < bw)
+    inside = (yy >= 0) & (yy < bh) & (xx >= 0) & (xx < bw)
+    region = img[by0:by1, bx0:bx1]
+    if has_bg.any():                         # solid sprites: paint them, in order
+        sel = has_bg[:, None, None] & inside
+        n = np.broadcast_to(np.arange(len(idx))[:, None, None], tiles.shape)[sel]
+        a = tiles[sel][:, None]
+        py, px = np.broadcast_to(yy, tiles.shape)[sel], np.broadcast_to(xx, tiles.shape)[sel]
+        region[py, px] = back[n] + a * (col[n] - back[n])
+        if cov is not None:
+            cov[by0:by1, bx0:bx1][py, px] = 1.0
+    valid = (tiles > 0.02) & ~has_bg[:, None, None] & inside
+    if not valid.any():
+        return
     n = np.broadcast_to(np.arange(len(idx))[:, None, None], tiles.shape)[valid]
     flat = ((yy * bw + xx) * 3)[valid]
-    a = tiles[valid]
-    # Additive onto black: back + a * (col - back) puts the glyph over its background.
-    weights = (back[n] + a[:, None] * (col[n] - back[n])).ravel()
+    weights = (tiles[valid][:, None] * col[n]).ravel()
     flat3 = (flat[:, None] + np.arange(3)).ravel()
     acc = np.bincount(flat3, weights, minlength=bw * bh * 3).astype(np.float32)
-    img[by0:by1, bx0:bx1] += acc.reshape(bh, bw, 3)
+    region += acc.reshape(bh, bw, 3)
 
 
 def _sprite_glow(sp: Sprites, atlas: GlyphAtlas, shape) -> np.ndarray | None:
@@ -235,10 +281,15 @@ def _sprite_glow(sp: Sprites, atlas: GlyphAtlas, shape) -> np.ndarray | None:
 
 
 def compose(atlas: GlyphAtlas, grid: Grid, glow_strength: float = 1.0,
-            sprites: Sprites | None = None) -> np.ndarray:
-    """Render the grid on black (empty cells are glyph 0 / colour 0), add the sprites
-    and the glow."""
-    img = atlas.render(grid.chars, grid.colors, grid.bold, grid.bg if grid.has_bg else None)
+            sprites: Sprites | None = None, under: np.ndarray | None = None,
+            sway: tuple | None = None) -> np.ndarray:
+    """Render the grid over the `under` backdrop (float32, same size, or black), bend what's
+    on the grid by `sway` (see apply_sway; the backdrop stays put), add the sprites and
+    the glow."""
+    img = atlas.render(grid.chars, grid.colors, grid.bold, grid.bg if grid.has_bg else None,
+                       grid.bgmask, under)
+    if sway is not None:
+        apply_sway(img, *sway, cells=grid.occupied if under is not None else None)
     extra = None
     if sprites is not None and len(sprites):
         H, W = img.shape[:2]
@@ -246,6 +297,21 @@ def compose(atlas: GlyphAtlas, grid: Grid, glow_strength: float = 1.0,
         extra = _sprite_glow(sprites, atlas, (H // 4, W // 4))
     _add_glow(img, grid.glow, glow_strength, extra)
     return cv2.convertScaleAbs(img)        # saturating float -> uint8 (values are >= 0)
+
+
+_shift_cache: dict = {}
+
+
+def shift_rows(img: np.ndarray, dx: np.ndarray, dy: np.ndarray) -> np.ndarray:
+    """Slide each pixel row of img by its own (dx, dy) (float px), edges repeated."""
+    H, W = img.shape[:2]
+    if float(np.abs(dx).max()) < 0.05 and float(np.abs(dy).max()) < 0.05:
+        return img
+    key = (H, W)
+    if key not in _shift_cache:
+        _shift_cache[key] = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    bx, by = _shift_cache[key]
+    return cv2.remap(img, bx - dx[:, None], by - dy[:, None], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
 def _add_glow(img: np.ndarray, glow: np.ndarray, strength: float,
@@ -272,9 +338,12 @@ def _add_glow(img: np.ndarray, glow: np.ndarray, strength: float,
 _sway_cache: dict = {}
 
 
-def apply_sway(img: np.ndarray, offset_px: float, x0: int, x1: int, y0: int, y1: int) -> None:
+def apply_sway(img: np.ndarray, offset_px: float, x0: int, x1: int, y0: int, y1: int,
+               cells: np.ndarray | None = None) -> None:
     """Bend the region [y0:y1, x0:x1] sideways, in place: `offset_px` at the top row,
-    easing to 0 at y1 (the ground) and fading out towards the left/right edges."""
+    easing to 0 at y1 (the ground) and fading out towards the left/right edges. With
+    `cells` (a rows x cols mask), only those cells bend (softly feathered), so a backdrop
+    behind them stays still."""
     if abs(offset_px) < 0.05:
         return
     H, W = img.shape[:2]
@@ -291,5 +360,9 @@ def apply_sway(img: np.ndarray, offset_px: float, x0: int, x1: int, y0: int, y1:
         _sway_cache[key] = (np.outer(ys, fade).astype(np.float32), base_x, base_y)
     weight, base_x, base_y = _sway_cache[key]
     region = img[y0:y1, x0:x1]
+    if cells is not None:
+        m = cv2.GaussianBlur(cells.astype(np.float32), (0, 0), 0.8)
+        m = cv2.resize(np.minimum(m * 1.6, 1.0), (W, H), interpolation=cv2.INTER_LINEAR)
+        weight = weight * m[y0:y1, x0:x1]
     map_x = base_x - weight * offset_px
     region[:] = cv2.remap(region, map_x, base_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)

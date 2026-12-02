@@ -4,11 +4,17 @@ Decorate an ASCII-art Christmas tree with hand gestures. It uses MediaPipe hand 
 
 It opens two windows side by side:
 
-- **Webcam**: your camera with the tracked hand skeleton, the current gesture and the twirl trail
+- **Webcam**: your camera with a glowing skeleton on each tracked hand (one colour per finger),
+  a badge naming the gesture, and live feedback for each gesture
 - **ASCII Christmas**: starts black. Twirl a finger and the tree swirls into existence: its
-  characters whirl in on a vortex and land from the ground up, while a night scene (crescent
-  moon, twinkling stars, shooting stars, snowy hills with little pines) fades in around it.
-  Keep twirling and the lights cascade down from the top.
+  characters whirl in on a 3D vortex and land from the ground up, while a night scene fades in
+  around it. Keep twirling and the lights cascade down from the top.
+
+The scene is seen from slightly above. The tree is a real 3D model drawn in ASCII, standing on
+a moonlit snowy plain that stretches away to a mountain range, with little pines, a sled track,
+a crescent moon, twinkling stars and the odd shooting star. Move a hand towards an edge of the
+webcam picture and the camera gently orbits that way: the tree turns and the world slides
+past with parallax.
 
 Both windows open sized to fit your screen. You can resize either one freely, and the picture
 scales to fill it while keeping its shape.
@@ -36,21 +42,33 @@ On macOS, give your terminal camera access in System Settings → Privacy & Secu
 | Snap your fingers | A present pops into being in a burst of glitter where you snapped and drops under the tree (once the tree stands) |
 | Open palm | It starts snowing; snow piles up on the ground, the branches and the presents |
 | Fist, held ~1 s | The tree swirls back up and away, and the screen goes black again |
+| Hand near an edge of the webcam picture | The camera looks around: left/right orbits round the tree, up/down tilts the view. The middle of the picture is a dead zone, so the other gestures don't move it. With no hand near an edge it drifts back |
 
 Effects build up and stay until you reset.
 
+The webcam window shows what it sees: a twirling finger leaves a golden comet trail, with a
+ring round the fingertip filling up as the tree grows (then as it lights up). An armed snap
+pulses between thumb and middle finger and bursts when it fires. A held fist shows a countdown
+ring, and an open palm swirls snowflakes. The bands along the edges light up while your hand
+is steering the camera. In the scene, your fingertip is a glowing sparkle with a trail.
+
 ## Animations
 
-- The tree forms from a whirlwind: every character flies in on its own spiral, as a glyph that
-  moves pixel by pixel instead of hopping between cells. Rows land as spinning rings from the
-  ground up, each tier flashes as it locks in, and the finished tree lands with a shockwave and a
-  little wobble.
+- The tree forms from a whirlwind: every character flies in on its own 3D spiral round the trunk,
+  as a glyph that moves pixel by pixel instead of hopping between cells. Rows land as spinning
+  rings from the ground up, each tier flashes as it locks in, and the finished tree lands with a
+  shockwave rolling out across the snow and a little wobble.
 - The lights follow from the top down: each bulb pops with a few sparks, and ornaments drop onto
   their branches just behind them. When it's fully lit, a sparkle sweeps back up the string.
-- The tree is a solid, shaded fir: bold ASCII needles (rows of `/` `\` strokes drooping outward
-  and `^` tufts) over a filled green body, lit from the upper left, darker under each tier.
-  Its lights cast soft coloured light onto the branches around them, and a gentle shimmer of
-  light ripples across the needles.
+- The tree is a 3D fir of seven layered skirts of branches, each with a scalloped, drooping
+  hem. Every character comes from the surface in front of it: rows of branch tips (`v`, and
+  `/` `\` `_` strokes following each row's curve as seen from above) run round each tier, with
+  sparse needles between and dark valleys between the branches. The filled green body is lit
+  from the upper left with a cool moonlit rim, darker in the valleys and under each tier, and
+  each branch is a slightly different green. Its lights cast soft coloured light onto the
+  branches around them, and a gentle shimmer of light ripples across the needles.
+- Lights, tinsel and ornaments wrap all the way round the tree. As the camera turns they come
+  round the front; the ones on the far side glow faintly through the branches.
 - The tree sways gently, more in the wind while it's snowing.
 - Once lit, the lights cycle every ~12 s between twinkle, chase, alternate and a rainbow wave.
 - While you twirl, a spark races along the light string to each newly lit bulb.
@@ -65,7 +83,11 @@ Effects build up and stay until you reset.
   They hop up where you snapped, fly in an arc under gravity trailing glitter, land with a puff
   of snow and bounce a couple of times before settling, stack on each other's lids (riding the
   one below if it's still moving), and now and then a glint runs along the ribbon or the bow wiggles.
-- Snowflakes tumble in three layers of depth, drift with the wind and puff up when they land.
+  They go either side of the tub, in a front row or (small ones) a row behind the tree, which
+  hides them partly.
+- Snowflakes tumble in three layers of depth, drift with the wind and puff up where they land
+  on the plain, near or far. Fresh snow slowly whitens the ground, and settles on the branch
+  tips first, leaving the tree green underneath.
 
 ## Sound
 
@@ -88,7 +110,7 @@ It uses `sounddevice`. Without it, or without an audio output, the app runs sile
 
 Keys work with either window focused. Closing either window quits.
 
-`q`/`Esc` quit · `r` reset · `m` sound on/off · `s` save both windows to `screenshots/`
+`q`/`Esc` quit · `r` reset · `c` camera look-around on/off · `m` sound on/off · `s` save both windows to `screenshots/`
 
 Without gestures: `l` twirl +25% (the first press grows the tree, later ones add lights) · `x` star · `p` present · `n` snow on/off
 
@@ -106,8 +128,11 @@ Options:
 
 - `webcam_draw.py`: camera, hand tracking, the two windows and the main loop
 - `gestures.py`: hand poses plus twirl, clap, snap and hold detection
+- `hand_overlay.py`: how the hands are drawn (the webcam overlay, and the cursor in the scene)
+- `camera.py`: the orbiting, slightly overhead camera, and steering it from the hand's position
+- `tree3d.py`: the 3D tree model and how it's drawn in ASCII (z-buffered into the character grid)
 - `window_fit.py`: makes the windows resizable on macOS (OpenCV's Cocoa windows don't scale
   their picture on their own)
-- `xmas_scene.py`: the scenery, tree, lights, ornaments, star, presents, snow and their animations
+- `xmas_scene.py`: the scenery, lights, ornaments, star, presents, snow and their animations
 - `sfx.py`: the synthesized sound effects and the audio mixer
-- `ascii_render.py`: the font glyph atlas, grid rendering, free-moving glyph sprites, the glow and the tree sway
+- `ascii_render.py`: the font glyph atlas, grid rendering over the backdrop, free-moving glyph sprites, the glow, the tree sway and the parallax shift

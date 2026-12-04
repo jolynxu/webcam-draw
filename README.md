@@ -8,7 +8,8 @@ It opens two windows side by side:
   a badge naming the gesture, and live feedback for each gesture
 - **ASCII Christmas**: starts black. Twirl a finger and the tree swirls into existence: its
   characters whirl in on a 3D vortex and land from the ground up, while a night scene fades in
-  around it. Keep twirling and the lights cascade down from the top.
+  around it. Keep twirling and the lights cascade down from the top. The tree turns slowly on
+  its own, and twirling spins it faster.
 
 The scene is seen from slightly above. The tree is a real 3D model drawn in ASCII, standing on
 a moonlit snowy plain that stretches away to a mountain range, with little pines, a sled track,
@@ -37,11 +38,11 @@ On macOS, give your terminal camera access in System Settings → Privacy & Secu
 
 | Gesture | Effect |
 |---|---|
-| Twirl your index finger in circles | About half a circle sets the tree swirling into existence (~2.5 s, in the direction you twirl). Once it stands, keep twirling: lights, tinsel and ornaments cascade down from the top (~3 circles to fully light it) |
+| Twirl your index finger in circles | About half a circle sets the tree swirling into existence (~2.5 s, in the direction you twirl). Once it stands, keep twirling: lights, tinsel and ornaments cascade down from the top (~3 circles to fully light it), and the tree spins faster in the direction you twirl, then coasts back to a slow turn |
 | Clap | A golden star pops onto the top with a flash, a shockwave and a burst of sparkles, and every light flares (once the tree stands). Clap again and it flips round |
 | Snap your fingers | A present pops into being in a burst of glitter where you snapped and drops under the tree (once the tree stands) |
 | Open palm | It starts snowing; snow piles up on the ground, the branches and the presents |
-| Fist, held ~1 s | The tree swirls back up and away, and the screen goes black again |
+| Fist, held ~1 s | The tree spins up and swirls back up and away, and the screen goes black again |
 | Hand near an edge of the webcam picture | The camera looks around: left/right orbits round the tree, up/down tilts the view. The middle of the picture is a dead zone, so the other gestures don't move it. With no hand near an edge it drifts back |
 
 Effects build up and stay until you reset.
@@ -54,10 +55,16 @@ is steering the camera. In the scene, your fingertip is a glowing sparkle with a
 
 ## Animations
 
-- The tree forms from a whirlwind: every character flies in on its own 3D spiral round the trunk,
-  as a glyph that moves pixel by pixel instead of hopping between cells. Rows land as spinning
-  rings from the ground up, each tier flashes as it locks in, and the finished tree lands with a
-  shockwave rolling out across the snow and a little wobble.
+- The tree forms from a whirlwind that gathers pace: every character flies in on its own 3D
+  spiral round the trunk, as a glyph that moves pixel by pixel instead of hopping between
+  cells. Rows land as spinning rings from the ground up on a tree that is already turning. As
+  each tier locks in, a band of light runs round its hem from the front to the back and sparks
+  fly off it with the spin. The finished tree lands with a shockwave rolling out across the
+  snow and a little wobble, then slows to its idle turn.
+- The tree turns like a turntable, about once every 45 seconds. The light stays put while the
+  branches move through it, so the lit side is always upper left. Twirling spins it faster
+  (with momentum: twirl the other way to slow it or reverse it), and it coasts back down.
+  Torn down, it spins up faster and faster and flings its characters away.
 - The lights follow from the top down: each bulb pops with a few sparks, and ornaments drop onto
   their branches just behind them. When it's fully lit, a sparkle sweeps back up the string.
 - The tree is a 3D fir of seven layered skirts of branches, each with a scalloped, drooping
@@ -67,27 +74,33 @@ is steering the camera. In the scene, your fingertip is a glowing sparkle with a
   from the upper left with a cool moonlit rim, darker in the valleys and under each tier, and
   each branch is a slightly different green. Its lights cast soft coloured light onto the
   branches around them, and a gentle shimmer of light ripples across the needles.
-- Lights, tinsel and ornaments wrap all the way round the tree. As the camera turns they come
-  round the front; the ones on the far side glow faintly through the branches.
+- Lights, tinsel and ornaments wrap all the way round the tree and turn with it. They fade in
+  and out smoothly as they come round the edge, and the ones on the far side glow faintly
+  through the branches. Each bulb's glow glides with it rather than stepping from character
+  to character, and when the tree spins fast the bulbs streak. Baubles swing on their hooks
+  when the spin changes and lean outwards while it spins.
 - The tree sways gently, more in the wind while it's snowing.
 - Once lit, the lights cycle every ~12 s between twinkle, chase, alternate and a rainbow wave.
 - While you twirl, a spark races along the light string to each newly lit bulb.
 - Everything fades smoothly rather than blinking: bulbs glow up as they're lit, tinsel shimmers,
   baubles swing and glint, candy-cane stripes cycle, and fairy sparkles fade in and out.
 - The star is a solid, beveled 3D star whose facets catch a slowly moving light. It pops in with
-  an elastic bounce while spinning into place, then breathes and wobbles gently. A sheen sweeps
+  an elastic bounce while spinning into place, then breathes and wobbles gently. It turns with
+  the tree (a bright sliver edge-on), and spun fast it throws sparks off its tips. A sheen sweeps
   across it, glints flare on its tips, sparkles orbit it on a tilted ring, rays of light turn
   around it, a lens streak pulses, and magic dust drifts down onto the tree.
 - Presents are solid wrapped 3D boxes (character cells with filled backgrounds) with a lit lid,
   a shaded side, patterned paper (stripes, gingham, dots or stars), a ribbon and a bow.
-  They hop up where you snapped, fly in an arc under gravity trailing glitter, land with a puff
-  of snow and bounce a couple of times before settling, stack on each other's lids (riding the
+  They hop up where you snapped and fly in an arc under gravity trailing glitter, their shadow
+  gathering on the snow below. They land with a squash and a ring of snow dust, and bounce a
+  couple of times before settling, stack on each other's lids (riding the
   one below if it's still moving), and now and then a glint runs along the ribbon or the bow wiggles.
   They go either side of the tub, in a front row or (small ones) a row behind the tree, which
   hides them partly.
 - Snowflakes tumble in three layers of depth, drift with the wind and puff up where they land
   on the plain, near or far. Fresh snow slowly whitens the ground, and settles on the branch
-  tips first, leaving the tree green underneath.
+  tips first, leaving the tree green underneath. A spinning tree drags the air round with it,
+  so the flakes swirl past it, and spinning it hard flings the snow off its branches.
 
 ## Sound
 
@@ -130,7 +143,7 @@ Options:
 - `gestures.py`: hand poses plus twirl, clap, snap and hold detection
 - `hand_overlay.py`: how the hands are drawn (the webcam overlay, and the cursor in the scene)
 - `camera.py`: the orbiting, slightly overhead camera, and steering it from the hand's position
-- `tree3d.py`: the 3D tree model and how it's drawn in ASCII (z-buffered into the character grid)
+- `tree3d.py`: the 3D tree model and how it's drawn in ASCII (turned, lit and z-buffered into the character grid)
 - `window_fit.py`: makes the windows resizable on macOS (OpenCV's Cocoa windows don't scale
   their picture on their own)
 - `xmas_scene.py`: the scenery, lights, ornaments, star, presents, snow and their animations

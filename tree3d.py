@@ -1,10 +1,10 @@
 """A 3D Christmas fir drawn in ASCII.
 
 The tree is a cloud of surface samples: seven overlapping conical skirts of branches with
-scalloped, drooping hems, a trunk and a wooden tub. Each frame the samples are projected
-through the `Camera` and z-buffered into the character grid (only when the camera has
-actually moved; otherwise the last raster is reused). Each visible cell takes its glyph
-from the sample in front:
+scalloped, drooping hems, a trunk and a wooden tub, all the way round. Each frame the
+samples are turned by the tree's spin, projected through the `Camera` and z-buffered into
+the character grid (only when the camera or the tree has actually moved; otherwise the
+last raster is reused). Each visible cell takes its glyph from the sample in front:
 
 - rows of branch tips run round each tier parallel to its hem, arching up between the
   branches: strokes following the row on screen, with v's where the tips droop,
@@ -13,7 +13,9 @@ from the sample in front:
 - the silhouette gets outline strokes.
 
 The cell's background colour is the shaded surface (lit from the upper left, darker in the
-valleys and under each tier), so the tree reads as a solid, layered fir.
+valleys and under each tier), so the tree reads as a solid, layered fir. The lighting is
+worked out per frame in the world, so as the tree turns its branches move through the
+light rather than carrying it round with them.
 """
 
 from __future__ import annotations
@@ -67,6 +69,24 @@ def _hash(n: int, seed: int) -> np.ndarray:
     return np.random.default_rng(seed).random(n).astype(np.float32)
 
 
+def _rot_y(v: np.ndarray, a: float) -> np.ndarray:
+    """Turn a vector about the vertical axis (the same sense as the tree's spin)."""
+    c, s = math.cos(a), math.sin(a)
+    return np.array([c * v[0] - s * v[2], v[1], s * v[0] + c * v[2]], np.float32)
+
+
+def _ramp(idx: np.ndarray) -> np.ndarray:
+    """The green ramp at fractional positions 0..5."""
+    lo = np.floor(idx).astype(np.intp)
+    hi = np.minimum(lo + 1, 5)
+    return GREENS[lo] + (GREENS[hi] - GREENS[lo]) * (idx - lo)[:, None]
+
+
+# Fixed in the world: the key light from the upper left and in front, and the moon's rim.
+LIGHT = np.array([-0.5, 0.8, -0.55], np.float32) / np.linalg.norm([-0.5, 0.8, -0.55])
+RIM = np.array([-0.85, 0.35, 0.4], np.float32) / np.linalg.norm([-0.85, 0.35, 0.4])
+
+
 @dataclass
 class Raster:
     """The tree as seen by the camera right now: one sample per covered cell."""
@@ -95,7 +115,7 @@ class TreeModel:
     BRANCHES = (7, 9, 11, 12, 14, 15, 17)
     FLARE = 1.35               # skirt profile: >1 flares out towards the hem
 
-    def __init__(self, height: float = 30.0, seed: int = 7, pitch: float = 0.4):
+    def __init__(self, height: float = 30.0, seed: int = 7):
         rng = np.random.default_rng(seed)
         self.H = H = height
         self.y_bot = 12.0                    # foliage hem height at the bottom
@@ -114,12 +134,13 @@ class TreeModel:
             tiers[i][2] = 0.35 * (rt_a + (rh_a - rt_a) * s ** self.FLARE)
         self.tiers = tiers
 
-        parts = [self._foliage(rng, pitch), self._trunk_and_tub(rng)]
+        parts = [self._foliage(rng), self._trunk_and_tub(rng)]
         f = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
         self.P, self.N, self.Ts, self.Tp, self.Tn = f["P"], f["N"], f["Ts"], f["Tp"], f["Tn"]
         self.kind, self.tier, self.s = f["kind"], f["tier"], f["s"]
         self.stroke, self.hash = f["stroke"], f["hash"]
         self.col, self.bg = f["col"], f["bg"]
+        self.ao, self.bh = f["ao"], f["bh"]
         self.n = len(self.kind)
         self.up = self.N[:, 1].copy()
         # Snow settles first on the outer ends of the branches, then creeps inwards.
@@ -157,7 +178,7 @@ class TreeModel:
             out[ok] = np.maximum(out[ok], rt + (rh - rt) * s[ok] ** self.FLARE)
         return out
 
-    def _foliage(self, rng, pitch):
+    def _foliage(self, rng):
         PHI, S, TI = [], [], []
         for i, (yt, yh, rt, rh, _nb, _off) in enumerate(self.tiers):
             slant = math.hypot(rh - rt, yt - yh)
@@ -178,9 +199,9 @@ class TreeModel:
         N = _norm(np.cross(Tp, Ts))
         out = N[:, 0] * np.cos(phi) + N[:, 2] * np.sin(phi) + N[:, 1]
         N[out < 0] *= -1
-        # Drop what can never face the camera (the far side), keeping the silhouette.
-        view = np.array([0.0, math.sin(pitch), -math.cos(pitch)])
-        keep = (N @ view) > -0.42
+        # Downward-facing undersides never show from above: drop them. The rest goes all
+        # the way round, since the tree turns (the far side is culled per frame).
+        keep = N[:, 1] > -0.6
         P, N, Ts, Tp, phi, s, tier, lobe = (a[keep] for a in (P, N, Ts, Tp, phi, s, tier, lobe))
         n = len(s)
 
@@ -206,10 +227,8 @@ class TreeModel:
         stroke = np.where(band, np.where(np.abs(a) < 0.16, 2, 1), 0)
         stroke = np.where(kind == K_HEM, np.where(np.abs(a) < 0.17, 2, 1), stroke).astype(np.int8)
 
-        # Shading: key light from the upper left and in front, ambient occlusion in the
-        # valleys and in the band right under each tier above, a cool moonlit rim.
-        L = _norm(np.array([[-0.5, 0.8, -0.55]]))[0]
-        d = np.clip(N @ L, -1, 1)
+        # Shading (see _shade, done per frame since the tree turns under a fixed light):
+        # ambient occlusion in the valleys and in the band right under each tier above.
         ao = 0.70 + 0.30 * lobe
         for i in range(1, self.TIERS):
             yh_a, rh_a = self.tiers[i - 1][1], self.tiers[i - 1][3]
@@ -219,33 +238,14 @@ class TreeModel:
             under = sel & (below > -0.6) & (below < 4.5) & (rho < rh_a * 1.04)
             ao[under] *= 0.18 + 0.82 * np.clip(below[under] / 4.5, 0, 1) ** 0.7
         ao *= 0.85 + 0.15 * s
-        idx = np.clip((0.4 + 4.6 * (0.5 + 0.5 * d)) * ao + (h - 0.5) * 0.4, 0, 5)
-        lo = np.floor(idx).astype(int)
-        hi = np.minimum(lo + 1, 5)
-        fr = (idx - lo)[:, None]
-        shade = GREENS[lo] + (GREENS[hi] - GREENS[lo]) * fr
         # Each branch is a slightly different green, from blue-ish to yellow-ish.
         bh = np.mod(np.round(u) * 0.6180339 + tier * 0.37, 1.0)
-        tint = np.where(bh[:, None] < 0.5, TEAL, OLIVE)
-        shade = shade + (tint - shade) * (0.18 * np.abs(bh - 0.5) * 2)[:, None]
-        g_idx = np.clip(idx + 0.9, 0, 5)
-        lo2 = np.floor(g_idx).astype(int)
-        hi2 = np.minimum(lo2 + 1, 5)
-        glyph = GREENS[lo2] + (GREENS[hi2] - GREENS[lo2]) * (g_idx - lo2)[:, None]
-        glyph = glyph + (tint - glyph) * (0.14 * np.abs(bh - 0.5) * 2)[:, None]
-        rim = np.clip(N @ _norm(np.array([[-0.85, 0.35, 0.4]]))[0], 0, 1) ** 2
-        glyph = glyph + MOONLIT * (0.22 * rim)[:, None]
-        col = np.minimum(glyph * 1.06, 255)
-        bg = shade * 0.34
-        bg[kind == K_VALLEY] *= 0.72
-        col[kind == K_VALLEY] *= 0.7
-        col[kind == K_HEM] = np.minimum(col[kind == K_HEM] * 1.3 + 12, 255)
-        bg[kind == K_HEM] *= 1.1
+        z3 = np.zeros((n, 3), np.float32)
         return {"P": P.astype(np.float32), "N": N.astype(np.float32), "Ts": Ts.astype(np.float32),
                 "Tp": Tp.astype(np.float32), "Tn": Tn.astype(np.float32), "kind": kind,
                 "tier": tier.astype(np.int8), "s": s.astype(np.float32), "stroke": stroke,
-                "hash": h, "col": col.astype(np.float32), "bg": bg.astype(np.float32),
-                "lobe": lobe.astype(np.float32)}
+                "hash": h, "col": z3, "bg": z3.copy(), "lobe": lobe.astype(np.float32),
+                "ao": ao.astype(np.float32), "bh": bh.astype(np.float32)}
 
     def _trunk_and_tub(self, rng):
         P, N, Ts, Tp, kind = [], [], [], [], []
@@ -273,25 +273,24 @@ class TreeModel:
         P, N, Ts, Tp, kind = (np.concatenate(a) for a in (P, N, Ts, Tp, kind))
         n = len(kind)
         h = _hash(n, 21)
-        L = _norm(np.array([[-0.5, 0.8, -0.55]]))[0]
-        lit = 0.45 + 0.55 * np.clip(N @ L, 0, 1)
         phi = np.arctan2(P[:, 2], P[:, 0])
         slat = np.mod(phi * 26 / (2 * math.pi), 1.0) < 0.28
-        col = np.zeros((n, 3), np.float32)
+        col = np.zeros((n, 3), np.float32)          # unlit colours: _shade lights them
         bg = np.zeros((n, 3), np.float32)
         for k, fg, back in ((K_TRUNK, BARK[2], BARK[1] * 0.45), (K_TUB, WOOD[2], WOOD[1] * 0.5),
                             (K_BAND, METAL, METAL * 0.32), (K_RIM, WOOD[2] * 1.1, WOOD[2] * 0.45),
                             (K_SOIL, SOIL * 1.6, SOIL * 0.5)):
             sel = kind == k
-            col[sel] = fg * lit[sel, None]
-            bg[sel] = back * lit[sel, None]
+            col[sel] = fg
+            bg[sel] = back
         dark = (kind == K_TUB) & slat
-        col[dark] = WOOD[0] * lit[dark, None] * 1.2
+        col[dark] = WOOD[0] * 1.2
         stroke = np.where(kind == K_TUB, slat, h < 0.5).astype(np.int8)
         return {"P": P.astype(np.float32), "N": N.astype(np.float32), "Ts": Ts.astype(np.float32),
                 "Tp": Tp.astype(np.float32), "Tn": Ts.astype(np.float32), "kind": kind,
                 "tier": np.full(n, -1, np.int8), "s": np.zeros(n, np.float32), "stroke": stroke,
-                "hash": h, "col": col, "bg": bg, "lobe": np.zeros(n, np.float32)}
+                "hash": h, "col": col, "bg": bg, "lobe": np.zeros(n, np.float32),
+                "ao": np.ones(n, np.float32), "bh": np.zeros(n, np.float32)}
 
     # ------------------------------------------------------------ decorations
 
@@ -331,8 +330,53 @@ class TreeModel:
 
     # ------------------------------------------------------------ raster
 
-    def rasterize(self, cam: Camera, R: int, C: int) -> Raster:
-        col, row, depth = cam.project(self.P)
+    def _shade(self, wi: np.ndarray, spin: float):
+        """Glyph and background colours of samples `wi`, lit by the fixed key light from the
+        upper left and the cool moonlit rim, with the tree turned by `spin`."""
+        Ll, Rl = _rot_y(LIGHT, -spin), _rot_y(RIM, -spin)          # the lights, in the tree's frame
+        N = self.N[wi]
+        d = np.clip(N @ Ll, -1, 1)
+        fol = self.foliage[wi]
+        colors = np.empty((len(wi), 3), np.float32)
+        bg = np.empty((len(wi), 3), np.float32)
+        nf = np.flatnonzero(~fol)                        # trunk and tub
+        if len(nf):
+            lit = (0.45 + 0.55 * np.clip(d[nf], 0, 1))[:, None]
+            colors[nf] = self.col[wi[nf]] * lit
+            bg[nf] = self.bg[wi[nf]] * lit
+        f = np.flatnonzero(fol)
+        if len(f):
+            w = wi[f]
+            idx = np.clip((0.4 + 4.6 * (0.5 + 0.5 * d[f])) * self.ao[w] + (self.hash[w] - 0.5) * 0.4, 0, 5)
+            bh = self.bh[w]
+            tint = np.where(bh[:, None] < 0.5, TEAL, OLIVE)
+            tm = (np.abs(bh - 0.5) * 2)[:, None]
+            shade = _ramp(idx)
+            shade += (tint - shade) * (0.18 * tm)
+            glyph = _ramp(np.clip(idx + 0.9, 0, 5))
+            glyph += (tint - glyph) * (0.14 * tm)
+            glyph += MOONLIT * (0.22 * np.clip(N[f] @ Rl, 0, 1) ** 2)[:, None]
+            c = np.minimum(glyph * 1.06, 255)
+            b = shade * 0.34
+            k = self.kind[w]
+            v = k == K_VALLEY
+            b[v] *= 0.72
+            c[v] *= 0.7
+            hm = k == K_HEM
+            c[hm] = np.minimum(c[hm] * 1.3 + 12, 255)
+            b[hm] *= 1.1
+            colors[f] = c
+            bg[f] = b
+        return colors, bg
+
+    def rasterize(self, cam: Camera, R: int, C: int, spin: float = 0.0) -> Raster:
+        """Z-buffer the tree, turned by `spin` radians about its axis, into the grid."""
+        yaw = cam._last[0] + spin                       # turning the tree = orbiting the camera
+        pitch = cam.BASE_PITCH + cam._last[1]
+        cy, sy, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
+        view = np.array([-cp * sy, sp, -cp * cy], np.float32)     # towards the camera, tree frame
+        sub = np.flatnonzero(self.N @ view > -0.42)     # the far side can't win a cell anyway
+        col, row, depth = cam.project(self.P[sub], yaw=yaw)
         ci, ri = np.floor(col).astype(np.intp), np.floor(row).astype(np.intp)
         ok = (ci >= 0) & (ci < C) & (ri >= 0) & (ri < R)
         ids = np.nonzero(ok)[0]
@@ -359,8 +403,9 @@ class TreeModel:
             m = win >= 0
         zbuf = np.full((R, C), np.inf, np.float32)
         rr, cc = np.nonzero(m)
-        wi = win[rr, cc]
-        zbuf[rr, cc] = depth[wi]
+        wl = win[rr, cc]                                # winners, indexing `sub`
+        zbuf[rr, cc] = depth[wl]
+        wi = sub[wl]                                    # ...and as sample ids
 
         # Silhouette: cells with an empty 4-neighbour.
         pad = np.pad(m, 1)
@@ -372,8 +417,8 @@ class TreeModel:
         h = self.hash[wi]
 
         def angle(T):
-            c1, r1, _ = cam.project(self.P[wi] + T[wi] * 0.6)
-            return np.degrees(np.arctan2((r1 - row[wi]) * 14.0, (c1 - col[wi]) * 8.0))
+            c1, r1, _ = cam.project(self.P[wi] + T[wi] * 0.6, yaw=yaw)
+            return np.degrees(np.arctan2((r1 - row[wl]) * 14.0, (c1 - col[wl]) * 8.0))
 
         chars = np.full(len(wi), _g(" "), np.intp)
         bold = np.zeros(len(wi), bool)
@@ -403,8 +448,7 @@ class TreeModel:
         sel = kind == K_SOIL
         chars[sel] = np.select([h[sel] < 0.3, h[sel] < 0.55], [_g("."), _g(",")], _g(":"))
 
-        colors = self.col[wi].copy()
-        bg = self.bg[wi].copy()
+        colors, bg = self._shade(wi, spin)
         # Outline the foliage's silhouette with strokes following its edge.
         out = edge & np.isin(kind, (K_NEEDLE, K_VALLEY, K_BRANCH))
         if out.any():

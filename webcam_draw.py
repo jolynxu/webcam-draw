@@ -9,7 +9,7 @@ Gestures
 --------
   Twirl your index finger in circles  -> the tree swirls in, then lights cascade down it
   Clap                                -> pop a glowing star on top
-  Snap your fingers                   -> a present pops in and drops under the tree
+  Snap your fingers                   -> Santa's sleigh flies over and drops a present
   Open palm                           -> make it snow
   Fist, held 3.5 s                    -> the tree swirls away (reset)
   Hand near an edge of the picture    -> the camera looks around

@@ -1,4 +1,5 @@
-"""The ASCII Christmas scene: night scenery, tree, lights, ornaments, star, presents, snow.
+"""The ASCII Christmas scene: night scenery, tree, lights, ornaments, star, presents
+(delivered by Santa's sleigh), snow.
 
 Seen from slightly above: the tree is a 3D model (tree3d.py) drawn through a gently
 orbiting camera (camera.py), standing on a snowy plain that stretches to the mountains.
@@ -117,6 +118,50 @@ PRESENT_STYLES = [  # box, ribbon, wrapping-paper pattern
 PRESENT_SIZES = [(9, 3, 2), (11, 3, 2), (11, 4, 2), (13, 4, 3), (15, 4, 3), (7, 3, 2), (17, 2, 3), (9, 4, 2)]
 BOW_FRAMES = ["(\\o/)", "<\\o/>"]
 
+# Santa's sleigh and reindeer, drawn facing right as (text, paint) rows: each paint letter
+# picks a colour, and the capitals (the hull, the sack) have a solid background so they read
+# as solid objects. Mirrored to fly left.
+SANTA_PAL = {  # letter: (colour, background or None, bold)
+    "r": (rgb(225, 40, 48), None, True),                 # coat and hat
+    "w": (rgb(245, 245, 250), None, True),               # fur trim, pom
+    "W": (rgb(250, 250, 255), rgb(150, 18, 26), True),   # beard, over the red coat
+    "s": (rgb(255, 200, 170), None, False),              # face
+    "k": (rgb(70, 50, 50), None, True),                  # eyes
+    "b": (rgb(190, 140, 80), None, False),               # sack outline
+    "B": (rgb(225, 180, 120), rgb(120, 80, 44), False),  # sack
+    "G": (rgb(255, 214, 100), rgb(130, 20, 28), True),   # hull and its gold trim
+    "R": (rgb(255, 120, 110), rgb(150, 18, 26), True),   # hull
+    "m": (rgb(205, 215, 235), None, True),               # runner
+    "d": (rgb(176, 112, 62), None, True),                # reindeer
+    "a": (rgb(225, 200, 150), None, False),              # antlers
+    "e": (rgb(50, 36, 30), None, True),                  # eye
+    "j": (rgb(255, 210, 70), None, True),                # harness bell
+}
+SLEIGH_ART = [
+    (r"         ,*      ", r"         ww      "),
+    (r"  .--.  /rr\     ", r"  bbbb  rrrr     "),
+    (r" (:#::){wwww}    ", r" bBBBBbwwwwww    "),
+    (r" |::#:|(o_o)rr   ", r" bBBBBbsksksrr   "),
+    (r"_|____|_\ww/_\_) ", r"GGGGGGGGWWWWGGGm "),
+    (r"\_____________/  ", r"GRRRRRRRRRRRRRG  "),
+    (r" `-.__________.-'", r" mmmmmmmmmmmmmmmm"),
+]
+REINDEER_ART = [   # two gallop frames: legs stretched, legs tucked
+    [(r"    \\// ", r"    aaaa "),
+     (r"  ,__/'o>", r"  dddddedd"),
+     (r"~(_o__)  ", r"dddjddd  "),
+     (r" //  \\  ", r" dd  dd  ")],
+    [(r"    \\// ", r"    aaaa "),
+     (r"  ,__/'o>", r"  dddddedd"),
+     (r"~(_o__)  ", r"dddjddd  "),
+     (r"  \\//   ", r"  dddd   ")],
+]
+SACK_DC = 4.0          # the sack's middle, in columns from the sleigh's left: presents drop from here
+TEAM_GAP = 19          # first pair of reindeer, columns ahead of the sleigh's left edge
+PAIR_SPACING = 12
+PAIR_W = 11
+MIRROR = str.maketrans("/\\()<>{}[]`'", "\\/)(><}{][`'"[:10] + "'`")
+
 # The star is a beveled five-pointed star, rasterised each frame: facet colours from a
 # deep amber (facing away from the light) through gold to pale gold (facing it).
 STAR_DARK = rgb(150, 72, 8)
@@ -201,6 +246,7 @@ class Present:
     z: float = 0.0            # its depth on the ground (for draw order)
     bounce_t: float = -10.0   # last time it hit the ground (for the squash)
     impact: float = 0.0
+    held: bool = False        # still in Santa's sack: its spot is reserved, it isn't drawn
 
 
 @dataclass
@@ -226,6 +272,17 @@ class Flake:
 
 
 @dataclass
+class Sleigh:
+    """One pass of Santa's sleigh across the sky. `x` is the sack's column (where presents
+    drop from); everything else is laid out ahead of it in the direction of flight."""
+    dir: int                  # +1 flying right, -1 left
+    x: float
+    drops: list               # [present, column to let go of it at]
+    dips: list                # where the flight path swoops down (one per drop)
+    phase: float
+
+
+@dataclass
 class Meteor:
     x: float
     y: float
@@ -239,6 +296,10 @@ class Scene:
     MAX_PRESENTS = 16
     MAX_FLAKES = 650
     GRAVITY = 70.0         # rows / s^2 for falling presents
+    SLEIGH_SPEED = 55.0    # cols / s
+    SLEIGH_Y0 = 3.0        # the sleigh's cruising height (top row)
+    SLEIGH_DIP = 5.0       # how far it swoops down to drop a present
+    DROP_TOSS = -4.0       # rows / s: the present is tossed up a little as it leaves the sack
     BOUNCE = 0.34          # fraction of speed kept on each bounce
     MODE_PERIOD = 12.0
     MODES = ("twinkle", "chase", "alternate", "wave")
@@ -720,6 +781,9 @@ class Scene:
         self.next_dust = 0.0
         self._star = None                 # this frame's star geometry, shared with sprites()
         self.presents: list[Present] = []
+        self.sleigh: Sleigh | None = None
+        self.sleigh_queue: list[Present] = []     # waiting for the next pass
+        self.dust_acc = 0.0
         self.particles: list[Particle] = []
         self.flakes: list[Flake] = []
         self.puffs: list[tuple[int, int, float]] = []
@@ -811,14 +875,18 @@ class Scene:
         self._emit("dismantle")
         self.snow_level = 0.0
         self.lights_target = self.progress
-        for p in self.presents[:4]:
+        dropped = [p for p in self.presents if not p.held]
+        for p in dropped[:4]:
             self._emit("poof", x=(p.x + p.w / 2) / self.C)
-        for p in self.presents:                           # presents and star go poof
+        for p in dropped:                                 # presents and star go poof
             self._burst(p.x + p.w / 2, p.y + p.h / 2, 14, (4, 14), (0.3, 0.8), [p.style[0], p.style[1], WHITE])
         if self.star_t is not None:
             self._emit("poof", x=0.5)
             self._burst(self.cx, self.star_center[0], 40, (6, 22), (0.4, 1.0), [GOLD, STAR_CORE, WHITE])
         self.presents = []
+        self.sleigh_queue = []
+        if self.sleigh is not None:                       # Santa keeps the rest, and flies on
+            self.sleigh.drops = []
         self.present_cap[:] = False
         self.star_t = None
 
@@ -895,16 +963,11 @@ class Scene:
             if spot is None:
                 continue
             row, c0, base, z = spot
-            # It pops into being where you snapped, hops up a little, then follows a
-            # ballistic arc that lands exactly on its spot.
-            start_x = float(min(max(col - w / 2, 0), self.C - w))
-            start_y = float(max(-h, row - 13 - self.rng.uniform(0, 3)))
-            vy0 = -self.rng.uniform(8, 12)
-            g = self.GRAVITY
-            fall = (-vy0 + math.sqrt(vy0 * vy0 + 2 * g * max(1.0, row - start_y))) / g
+            # The spot is taken now (so later snaps go elsewhere), but the present stays in
+            # Santa's sack until the sleigh flies over and drops it there.
             style = self.rng.choice(PRESENT_STYLES)
-            p = Present(w, h, row, c0, style, start_x, start_y, self.rng.uniform(0, 4), vy=vy0,
-                        vx=(c0 - start_x) / fall, base=base, depth=depth, behind=z > 0, z=z)
+            p = Present(w, h, row, c0, style, float(c0), -float(h), self.rng.uniform(0, 4),
+                        base=base, depth=depth, behind=z > 0, z=z, held=True)
             p.cells, p.bow_c = _present_cells(fw, body, depth, style)
             p.sprite = (np.array([c[0] for c in p.cells], np.float32),
                         np.array([c[1] for c in p.cells], np.float32),
@@ -914,11 +977,95 @@ class Scene:
             if base is not None:
                 base.has_top = True
             self.presents.append(p)
-            self._burst(start_x + w / 2, start_y + h / 2, 22, (5, 16), (0.3, 0.8), [style[1], GOLD, WHITE])
-            self.toast("+1 present")
-            self._emit("present", x=(start_x + w / 2) / self.C)
+            self._deliver(p)
+            self.toast("* here comes Santa! *")
             return True
         return False
+
+    # ---------------------------------------------------------------- Santa's sleigh
+
+    def _sleigh_y(self, s: Sleigh, xc) -> np.ndarray | float:
+        """The flight path: the sleigh's top row at column xc. It cruises high and swoops
+        down towards each drop; the reindeer follow the same path ahead of it."""
+        y = self.SLEIGH_Y0 + 0.6 * np.sin(np.asarray(xc) * 0.06 + s.phase)
+        if s.dips:
+            d = np.max([np.exp(-((np.asarray(xc) - r) / 40.0) ** 2) for r in s.dips], axis=0)
+            y = y + self.SLEIGH_DIP * d
+        return y
+
+    def _fall_time(self, dy: float) -> float:
+        v, g = self.DROP_TOSS, self.GRAVITY
+        return (-v + math.sqrt(v * v + 2 * g * max(1.0, dy))) / g
+
+    def _release_x(self, p: Present, d: int) -> float:
+        """Where to let go so the present, keeping some of the sleigh's speed, lands on its spot."""
+        target = p.col + p.w / 2
+        y = self.SLEIGH_Y0 + self.SLEIGH_DIP + 7                # about where it drops out under the runners
+        return target - d * 0.6 * self.SLEIGH_SPEED * self._fall_time(p.row - y)
+
+    def _deliver(self, p: Present) -> None:
+        """Give a present to the sleigh: on this pass if it hasn't flown past the spot yet,
+        else on the next one."""
+        s = self.sleigh
+        if s is not None:
+            rx = self._release_x(p, s.dir)
+            if 2 <= rx <= self.C - 2 and s.dir * (rx - s.x) > 3:
+                s.drops.append([p, rx])
+                s.dips.append(rx)
+                return
+        self.sleigh_queue.append(p)
+        if s is None:
+            self._start_pass()
+
+    def _start_pass(self) -> None:
+        """The sleigh flies in from the side farther from the first present's spot."""
+        first = self.sleigh_queue[0]
+        d = 1 if first.col + first.w / 2 > self.C / 2 else -1
+        drops, rest = [], []
+        for p in self.sleigh_queue:
+            rx = self._release_x(p, d)
+            (drops if 2 <= rx <= self.C - 2 or p is first else rest).append([p, rx])
+        self.sleigh_queue = [p for p, _ in rest]
+        # Starts with the lead reindeer just off the screen.
+        x = -1.0 - (TEAM_GAP + 3 * PAIR_SPACING + PAIR_W) + SACK_DC
+        if d < 0:
+            x = self.C - 1 - x
+        self.sleigh = Sleigh(d, x, drops, [rx for _, rx in drops], self.rng.uniform(0, 6.28))
+        self._emit("sleigh", right=d > 0)
+
+    def _update_sleigh(self, dt: float) -> None:
+        s = self.sleigh
+        if s is None:
+            if self.sleigh_queue and not self.dismantling:
+                self._start_pass()
+            return
+        s.x += s.dir * self.SLEIGH_SPEED * dt
+        y = float(self._sleigh_y(s, s.x))
+        for drop in [dr for dr in s.drops if s.dir * (s.x - dr[1]) >= 0]:
+            s.drops.remove(drop)
+            p = drop[0]
+            p.held = False                                   # out of the sack, with a toss
+            p.x, p.y = s.x - p.w / 2, y + 7.0
+            p.vy = self.DROP_TOSS
+            p.vx = (p.col - p.x) / self._fall_time(p.row - p.y)
+            self._burst(s.x, y + 4, 18, (4, 12), (0.3, 0.8), [p.style[1], GOLD, WHITE])
+            self.toast("+1 present")
+            self._emit("present", x=s.x / self.C)
+        # Stardust trails off the runners.
+        self.dust_acc += dt * 50
+        left_r = s.x - SACK_DC
+        while self.dust_acc >= 1:
+            self.dust_acc -= 1
+            cr = left_r + self.rng.uniform(1, 16)
+            cx = cr if s.dir > 0 else 2 * s.x - cr
+            self.particles.append(Particle(cx, y + 6.5, -s.dir * self.rng.uniform(2, 8), self.rng.uniform(-1, 2),
+                                           *(2 * [self.rng.uniform(0.5, 1.2)]),
+                                           self.rng.choice([GOLD, WHITE, STAR_CORE, MINT])))
+        # Gone once the sleigh is past the far edge (the reindeer went first).
+        u = s.x if s.dir > 0 else self.C - s.x
+        if u - SACK_DC > self.C + 1:
+            self.sleigh_queue = [dr[0] for dr in s.drops] + self.sleigh_queue
+            self.sleigh = None
 
     def _find_spot(self, w: int, h: int, pref_col: float):
         """Where a w x h present can go: on the snow left or right of the tub, in a front
@@ -949,7 +1096,8 @@ class Scene:
                     best = (d, r0, c0, z)
         if best is not None:
             return best[1], best[2], None, best[3]
-        bases = [p for p in self.presents if p.base is None and not p.has_top and p.w - p.depth >= w + 1]
+        bases = [p for p in self.presents if p.base is None and not p.has_top and not p.held
+                 and p.w - p.depth >= w + 1]
         if not bases:
             return None
         p = min(bases, key=lambda p: abs(p.col + p.w / 2 - pref_col))
@@ -969,8 +1117,10 @@ class Scene:
         self._refresh_view()
         self._update_decorations(dt)
 
+        self._update_sleigh(dt)
         for p in self.presents:                               # in order: bases before what's on them
-            self._present_physics(p, t, dt)
+            if not p.held:
+                self._present_physics(p, t, dt)
 
         alive = []
         for q in self.particles:
@@ -1167,8 +1317,8 @@ class Scene:
                 if dr <= p.depth and 0 <= p.row + dr < self.R and 0 <= p.col + dc < self.C:
                     self.present_cap[p.row + dr, p.col + dc] = True
         p.bounce_t, p.impact = t, min(1.0, p.vy / 30)
-        if p.vy > 5.0:
-            p.vy = -p.vy * self.BOUNCE
+        if p.vy > 5.0:                                        # (dropped from the sky: not too high)
+            p.vy = -min(p.vy, 45.0) * self.BOUNCE
         else:
             p.vy, p.x, p.resting = 0.0, float(p.col), True
 
@@ -1522,6 +1672,7 @@ class Scene:
                           np.broadcast_to(np.asarray(idx, np.intp), (n,)), col, glow, bg))
 
         self._sky_sprites(add, cell_w, cell_h)
+        self._sleigh_sprites(add)
         self._flight_sprites(add)
         self._bulb_sprites(add)
         self._vortex_sprites(add)
@@ -1541,7 +1692,7 @@ class Scene:
                 col = np.array(SNOW, np.float32) * (0.75 * (1 - tau) ** 1.5 * (0.4 + 0.6 * p.impact))
                 add(x[keep], y[keep], np.where(np.arange(40)[keep] % 3 == 0, ord("'") - FIRST, ord(".") - FIRST),
                     col, col * 0.2)
-            if not self._settled(p) and p.sprite:
+            if not self._settled(p) and p.sprite and not p.held:
                 dr, dc, idx, col, bg = p.sprite
                 x, y = p.x + dc, p.y + dr
                 if 0 <= sq < 0.14:                    # squashes as it lands, then springs back
@@ -1611,6 +1762,41 @@ class Scene:
             col = np.array(WHITE, np.float32)[None] * (k * fall)[:, None]
             ok = y < self.far_ridge_at(x) - 0.5                # behind the mountains
             add(x[ok], y[ok], idx[ok], col[ok], col[ok] * 0.7)
+
+    def _sleigh_sprites(self, add) -> None:
+        """Santa's sleigh and the eight reindeer galloping ahead of it in pairs, with reins."""
+        s = self.sleigh
+        if s is None:
+            return
+        t, d = self.now, s.dir
+        left_r = s.x - SACK_DC                       # laid out flying right, then mirrored
+
+        def screen(cr):
+            return cr if d > 0 else 2 * s.x - cr - 1
+
+        key = "idx_r" if d > 0 else "idx_l"
+        y0 = float(self._sleigh_y(s, s.x))
+        pts = []                                     # harness points, for the reins
+        for i in range(3, -1, -1):                   # the lead pair first, so nearer ones overlap
+            ph = t * 9.0 + i * 1.3
+            pa = _PAIR_ART[int(ph // math.pi) % 2]
+            c0 = left_r + TEAM_GAP + i * PAIR_SPACING
+            y = float(self._sleigh_y(s, screen(c0 + 5))) + 2 + 0.35 * math.sin(ph)
+            tw = 0.5 + 0.5 * math.sin(t * 13 + i * 2.1)
+            add(screen(c0 + pa["dc"]), y + pa["dr"], pa[key], pa["col"], pa["col"] * (pa["bell"] * 0.6 * tw)[:, None])
+            pts.append((c0, y + 2))
+        sa = _SLEIGH_ART
+        add(screen(left_r + sa["dc"]), y0 + sa["dr"], sa[key], sa["col"], None, sa["bg"])
+        # Reins: from Santa's hands to the first pair, and on from pair to pair.
+        pts.append((left_r + 13, y0 + 3))
+        pts.sort()
+        rein = np.array(GOLD_DIM, np.float32)
+        for (ca, ya), (cb, yb) in zip(pts, pts[1:]):
+            a = ca + (PAIR_W - 2 if ca > left_r + 14 else 1)
+            n = max(1, int(cb - a))
+            cs = a + np.arange(n, dtype=np.float32)
+            ys = ya + (yb - ya) * (cs - ca) / max(1e-3, cb - ca) + 0.25 * np.sin(np.pi * (cs - a) / n)
+            add(screen(cs), ys, ord("-") - FIRST, rein * 0.8)
 
     def far_ridge_at(self, x: np.ndarray) -> np.ndarray:
         c = np.clip(np.round(x).astype(int), 0, self.C - 1)
@@ -2032,6 +2218,40 @@ class Scene:
             col = np.array(mix(GOLD, WHITE, 0.4), np.float32) * (1 - tau) ** 1.4
             idx = np.where(np.arange(120) % 4 == 0, ord("*") - FIRST, ord(".") - FIRST)
             add(x, y, idx, col, col * 0.6)
+
+def _art_arrays(cells: list[tuple]) -> dict:
+    """Sprite arrays for a piece of art: cells (dr, dc, ch, paint letter, dim)."""
+    out = {"dr": np.array([c[0] for c in cells], np.float32), "dc": np.array([c[1] for c in cells], np.float32)}
+    for key, tr in (("idx_r", None), ("idx_l", MIRROR)):
+        out[key] = np.array([ord(c[2] if tr is None else c[2].translate(tr)) - FIRST
+                             + (N_GLYPHS if SANTA_PAL[c[3]][2] and not c[4] else 0) for c in cells], np.intp)
+    out["col"] = np.array([np.array(SANTA_PAL[c[3]][0]) * (0.62 if c[4] else 1.0) for c in cells], np.float32)
+    out["bg"] = np.array([SANTA_PAL[c[3]][1] or (0, 0, 0) for c in cells], np.float32)
+    out["bell"] = np.array([c[3] == "j" and not c[4] for c in cells], np.float32)
+    return out
+
+
+def _art_cells(rows, dr0=0, dc0=0, dim=False) -> dict:
+    cells = {}
+    for dr, (text, paint) in enumerate(rows):
+        for dc, ch in enumerate(text):
+            k = paint[dc] if dc < len(paint) else " "
+            if k != " " and (ch != " " or SANTA_PAL[k][1] is not None):
+                cells[(dr + dr0, dc + dc0)] = (ch, k, dim)
+    return cells
+
+
+def _pair_art(frame: int) -> dict:
+    """A pair of reindeer side by side: the far one a row up and a little ahead, dimmer,
+    and hidden wherever the near one is (in step with it but on the other leg)."""
+    cells = _art_cells(REINDEER_ART[1 - frame], -1, 2, True)
+    cells.update(_art_cells(REINDEER_ART[frame]))
+    return _art_arrays([(dr, dc, *v) for (dr, dc), v in cells.items()])
+
+
+_SLEIGH_ART = _art_arrays([(dr, dc, *v) for (dr, dc), v in _art_cells(SLEIGH_ART).items()])
+_PAIR_ART = [_pair_art(0), _pair_art(1)]
+
 
 def _present_cells(w: int, body: int, depth: int, style) -> tuple[list, int]:
     """A solid wrapped box drawn in oblique 3D: the lid recedes up and to the right by

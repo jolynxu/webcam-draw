@@ -40,7 +40,7 @@ On macOS, give your terminal camera access in System Settings → Privacy & Secu
 |---|---|
 | Twirl your index finger in circles | About half a circle sets the tree swirling into existence (~2.5 s, in the direction you twirl). Once it stands, keep twirling: lights, tinsel and ornaments cascade down from the top (~3 circles to fully light it), and the tree spins faster in the direction you twirl, then coasts back to a slow turn |
 | Clap | A golden star pops onto the top with a flash, a shockwave and a burst of sparkles, and every light flares (once the tree stands). Clap again and it flips round |
-| Snap your fingers | A present pops into being in a burst of glitter where you snapped and drops under the tree (once the tree stands) |
+| Snap your fingers | Santa flies over in his sleigh, pulled by eight reindeer, and drops a present that falls under the tree near where you snapped (once the tree stands) |
 | Open palm | It starts snowing; snow piles up on the ground, the branches and the presents |
 | Fist, held 3.5 s | The tree spins up and swirls back up and away, and the screen goes black again |
 | Hand near an edge of the webcam picture | The camera looks around: left/right orbits round the tree, up/down tilts the view. The middle of the picture is a dead zone, so the other gestures don't move it. With no hand near an edge it drifts back |
@@ -98,9 +98,14 @@ is steering the camera. In the scene, your fingertip is a glowing sparkle with a
   the tree (a bright sliver edge-on), and spun fast it throws sparks off its tips. A sheen sweeps
   across it, glints flare on its tips, sparkles orbit it on a tilted ring, rays of light turn
   around it, a lens streak pulses, and magic dust drifts down onto the tree.
+- Santa delivers the presents. A snap calls his sleigh: it flies in high across the sky from
+  the far side, pulled by eight reindeer galloping in pairs with jingling harness bells, and
+  trails stardust off its runners. It swoops down over the spot and drops the present, then
+  flies off the other side. Snap again while it's in the air and it drops that present on the
+  same pass, if it hasn't flown past the spot yet; otherwise it comes round again.
 - Presents are solid wrapped 3D boxes (character cells with filled backgrounds) with a lit lid,
   a shaded side, patterned paper (stripes, gingham, dots or stars), a ribbon and a bow.
-  They hop up where you snapped and fly in an arc under gravity trailing glitter, their shadow
+  They fall from the sleigh in an arc under gravity, trailing glitter, their shadow
   gathering on the snow below. They land with a squash and a ring of snow dust, and bounce a
   couple of times before settling, stack on each other's lids (riding the
   one below if it's still moving), and now and then a glint runs along the ribbon or the bow wiggles.
@@ -121,8 +126,9 @@ Every gesture and animation has its own sound, synthesized when the app starts (
   chord with sleigh bells and a soft boom.
 - Each bulb plays a music-box note, high at the top of the tree and low at the bottom, so the
   lights cascade as a falling melody. Ornaments go *ting*, and a full tree gets a rising run.
-- Clap: a pop, a fizz and a cascade of bells. A snap summons a present with a magic twinkle;
-  it swooshes down and lands with a thud and a jingle, panned to where it lands.
+- Clap: a pop, a fizz and a cascade of bells. A snap brings Santa's sleigh across your
+  speakers with sleigh bells on every stride and soft hoofbeats. Each present leaves the sack
+  with a magic twinkle and lands with a thud and a jingle, panned to where it lands.
 - Snow starts with a wind chime over a soft wind that follows the snowfall. A shooting star
   glides across the speakers, and the reset whooshes everything away.
 

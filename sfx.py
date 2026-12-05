@@ -278,6 +278,21 @@ def build_library() -> dict[str, np.ndarray]:
     L["meteor_r"] = (g * np.hstack([1 - 0.8 * ramp, 0.2 + 0.8 * ramp])).astype(np.float32)
     L["meteor_l"] = L["meteor_r"][:, ::-1].copy()
 
+    # Santa's sleigh passing overhead: a shake of sleigh bells on every stride of the gallop
+    # and soft hoofbeats in the air, swelling as it passes and panned across the sky.
+    dur = 6.5
+    out = np.zeros(int(dur * SR))
+    for k, at in enumerate(np.arange(0.05, dur - 0.5, 0.36)):
+        _place(out, shake(2 + k % 2, 0.06, 120 + k % 7, accent_last=k % 2 == 1), at, 0.7)
+        for j, dt in enumerate((0.16, 0.21, 0.27)):           # three hooves on the stride
+            _place(out, _thud(150 - 15 * j, 70, 0.12), at + dt, 0.1)
+    t = _t(dur)[:len(out)]
+    out *= 0.2 + 0.8 * np.sin(math.pi * t / dur) ** 1.5      # far, overhead, far again
+    g = rev(_norm(out, 0.5), 0.3)
+    ramp = np.linspace(0, 1, len(g))[:, None]
+    L["sleigh_r"] = (g * np.hstack([1 - 0.8 * ramp, 0.2 + 0.8 * ramp])).astype(np.float32)
+    L["sleigh_l"] = L["sleigh_r"][:, ::-1].copy()
+
     # Clap / wave before there's a tree: a gentle two-note "not yet".
     out = np.zeros(int(1.0 * SR))
     _place(out, tone(midi_hz(penta(8)), 0.8, MUSIC_BOX), 0.0, 0.6)
@@ -314,7 +329,7 @@ class Sfx:
     # Per-sound gains, so the mix stays balanced.
     GAIN = {"box": 0.30, "glock": 0.30, "tier": 0.55, "swirl": 0.9, "gust": 0.35, "built": 0.75,
             "star": 0.75, "sparkle": 0.5, "present": 0.5, "land": 0.6, "poof": 0.35, "snow": 0.45,
-            "dismantle": 0.6, "lit": 0.6, "meteor": 0.35, "nope": 0.35}
+            "dismantle": 0.6, "lit": 0.6, "meteor": 0.35, "nope": 0.35, "sleigh": 0.55}
 
     def __init__(self, enabled: bool = True, volume: float = 0.8):
         self.ok = False
@@ -455,3 +470,5 @@ class Sfx:
             self.play("dismantle")
         elif name == "meteor":
             self.play("meteor_r" if kw.get("right") else "meteor_l")
+        elif name == "sleigh":                    # Santa flying over, left to right or back
+            self.play("sleigh_r" if kw.get("right") else "sleigh_l")

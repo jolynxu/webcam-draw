@@ -50,16 +50,17 @@ def _ramp(n: int, flip: bool) -> np.ndarray:
 
 class HandOverlay:
     def __init__(self):
-        self.smooth: dict[str, np.ndarray] = {}
         self.badge: dict[str, list] = {}           # key -> [x, y, label, changed_at]
         self.fps = 30.0
         self.last = None
 
     # ------------------------------------------------------------ webcam window
 
-    def draw(self, frame: np.ndarray, result, hands: list[Hand], twirls: dict, snaps: dict,
-             snapped: dict[str, float], now: float, *, fist_progress: float | None,
-             progress: float, progress_label: str, steer: tuple[float, float]) -> np.ndarray:
+    def draw(self, frame: np.ndarray, landmarks: list[np.ndarray], hands: list[Hand],
+             trails: dict[str, list], armed: dict[str, bool], snapped: dict[str, float], now: float, *,
+             fist_progress: float | None, progress: float, progress_label: str,
+             steer: tuple[float, float], track_fps: float) -> np.ndarray:
+        """`landmarks`: each hand's 21 points in pixels (already smoothed by the tracker)."""
         h, w = frame.shape[:2]
         if self.last is not None and now > self.last:
             self.fps += (1.0 / (now - self.last) - self.fps) * 0.1
@@ -69,14 +70,8 @@ class HandOverlay:
         self._edges(out, steer)
 
         seen = set()
-        for lm, hand in zip(result.hand_landmarks, hands):
+        for pts, hand in zip(landmarks, hands):
             seen.add(hand.key)
-            raw = np.array([(p.x * w, p.y * h) for p in lm], np.float32)
-            prev = self.smooth.get(hand.key)
-            if prev is None or np.abs(prev - raw).max() > 0.25 * w:
-                prev = raw
-            pts = prev + (raw - prev) * 0.65
-            self.smooth[hand.key] = pts
             P = [tuple(int(v) for v in p) for p in pts]
             col = POSES[hand.pose][1]
 
@@ -107,24 +102,22 @@ class HandOverlay:
                 cv2.circle(out, P[tip], 8, fc, 2, cv2.LINE_AA)
                 cv2.circle(out, P[tip], 3, WHITE, -1, cv2.LINE_AA)
 
-            self._gesture_fx(out, glow, hand, P, twirls, snaps, snapped, now, fist_progress,
+            self._gesture_fx(out, glow, hand, P, trails, armed, snapped, now, fist_progress,
                              progress, progress_label)
-            self._badge(out, hand, pts, snaps, snapped, now)
+            self._badge(out, hand, pts, armed, snapped, now)
 
-        for key in [k for k in self.smooth if k not in seen]:
-            del self.smooth[key]
-            self.badge.pop(key, None)
+        for key in [k for k in self.badge if k not in seen]:
+            del self.badge[key]
 
         if hands:
             g = cv2.GaussianBlur(glow, (0, 0), 5)
             cv2.add(out, cv2.resize(g, (w, h), interpolation=cv2.INTER_LINEAR), dst=out)
-        self._hud(out, len(hands))
+        self._hud(out, len(hands), track_fps)
         return out
 
-    def _gesture_fx(self, out, glow, hand, P, twirls, snaps, snapped, now, fist_progress, progress, label):
+    def _gesture_fx(self, out, glow, hand, P, trails, armed, snapped, now, fist_progress, progress, label):
         if hand.pose == "point":
-            det = twirls.get(hand.key)
-            trail = det.trail if det else []
+            trail = trails.get(hand.key, [])
             n = len(trail)
             for i in range(1, n):                         # comet trail, fattening to the head
                 k = i / n
@@ -141,9 +134,8 @@ class HandOverlay:
                 cv2.ellipse(out, tip, (rad, rad), -90, 0, 360 * min(1.0, progress), col, 3, cv2.LINE_AA)
                 cv2.ellipse(glow, (tip[0] // 2, tip[1] // 2), (rad // 2, rad // 2), -90, 0,
                             360 * min(1.0, progress), col, 3, cv2.LINE_AA)
-        snap = snaps.get(hand.key)
         mid = ((P[4][0] + P[12][0]) // 2, (P[4][1] + P[12][1]) // 2)
-        if snap is not None and snap.armed:               # ready to snap: a pulsing ring
+        if armed.get(hand.key):                            # ready to snap: a pulsing ring
             r = int(14 + 4 * math.sin(now * 18))
             cv2.circle(out, mid, r, GOLD, 2, cv2.LINE_AA)
             cv2.circle(glow, (mid[0] // 2, mid[1] // 2), r // 2, GOLD, 2, cv2.LINE_AA)
@@ -181,12 +173,11 @@ class HandOverlay:
                     cv2.line(out, (p[0] - dx, p[1] - dy), (p[0] + dx, p[1] + dy), c, 1, cv2.LINE_AA)
                 cv2.circle(glow, (p[0] // 2, p[1] // 2), 3, c, -1, cv2.LINE_AA)
 
-    def _badge(self, out, hand, pts, snaps, snapped, now):
+    def _badge(self, out, hand, pts, armed, snapped, now):
         text, col = POSES[hand.pose]
-        snap = snaps.get(hand.key)
         if now - snapped.get(hand.key, -10.0) < 0.6:
             text, col = "* SNAP! *", GOLD
-        elif snap is not None and snap.armed:
+        elif armed.get(hand.key):
             text, col = "ready... snap!", GOLD
         tx, ty = float(pts[:, 0].mean()), float(pts[:, 1].min()) - 34
         b = self.badge.get(hand.key)
@@ -243,8 +234,9 @@ class HandOverlay:
             for poly in pts:
                 cv2.polylines(out, [np.array(poly, np.int32)], False, c, 2, cv2.LINE_AA)
 
-    def _hud(self, out, n_hands):
-        text = f"{n_hands} hand{'s' if n_hands != 1 else ''}  |  {self.fps:4.1f} fps"
+    def _hud(self, out, n_hands, track_fps):
+        text = (f"{n_hands} hand{'s' if n_hands != 1 else ''}  |  tracking {track_fps:4.1f} fps"
+                f"  |  drawing {self.fps:4.1f} fps")
         font = cv2.FONT_HERSHEY_SIMPLEX
         (tw, th), base = cv2.getTextSize(text, font, 0.5, 1)
         roi = out[8:8 + th + base + 10, 8:8 + tw + 16]
@@ -254,7 +246,7 @@ class HandOverlay:
 
 # ---------------------------------------------------------------- scene cursor
 
-def cursor_sprites(hands: list[Hand], twirls: dict, sx: float, sy: float, now: float,
+def cursor_sprites(hands: list[Hand], trails: dict, sx: float, sy: float, now: float,
                    cell_w: int, cell_h: int) -> Sprites | None:
     """Each hand as a glowing cursor in the scene (sx, sy: webcam px -> cells): a sparkle
     with a smooth fading trail on a pointing finger, a pose icon at the palm otherwise."""
@@ -270,8 +262,7 @@ def cursor_sprites(hands: list[Hand], twirls: dict, sx: float, sy: float, now: f
     gold, mint = (60.0, 196.0, 255.0), (200.0, 255.0, 150.0)
     for hand in hands:
         if hand.pose == "point":
-            det = twirls.get(hand.key)
-            trail = det.trail[-28:] if det else []
+            trail = trails.get(hand.key, [])[-28:]
             for i, (x, y) in enumerate(trail):
                 k = (i + 1) / len(trail)
                 c = tuple(v * (0.15 + 0.6 * k) for v in gold)

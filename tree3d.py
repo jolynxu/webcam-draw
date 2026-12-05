@@ -1,21 +1,25 @@
-"""A 3D Christmas fir drawn in ASCII.
+"""A 3D Christmas fir drawn in ASCII over a smooth, per-pixel shaded body.
 
-The tree is a cloud of surface samples: seven overlapping conical skirts of branches with
-scalloped, drooping hems, a trunk and a wooden tub, all the way round. Each frame the
-samples are turned by the tree's spin, projected through the `Camera` and z-buffered into
-the character grid (only when the camera or the tree has actually moved; otherwise the
-last raster is reused). Each visible cell takes its glyph from the sample in front:
+The tree is a cloud of surface samples on a natural fir: about twenty loose whorls of
+drooping boughs (with smaller boughs between them), each a flat spray of needles that leaves
+the trunk, arcs out and down and lifts a little at the tip, with side branchlets angled
+forwards in a herringbone and ragged edges. Behind them a dim inner cone gives the gaps
+between boughs shadowed depth. Then come a trunk and a wooden tub.
 
-- rows of branch tips run round each tier parallel to its hem, arching up between the
-  branches: strokes following the row on screen, with v's where the tips droop,
-- between the rows there are sparse needles, and the valleys between branches are dark,
-- each hem is drawn along its scalloped curve,
-- the silhouette gets outline strokes.
+Each frame the samples are turned by the tree's spin, projected through the `Camera` and
+z-buffered at a finer resolution than the character grid (`SX` x `SY` sub-cells a cell). That
+fine raster gives:
 
-The cell's background colour is the shaded surface (lit from the upper left, darker in the
-valleys and under each tier), so the tree reads as a solid, layered fir. The lighting is
-worked out per frame in the world, so as the tree turns its branches move through the
-light rather than carrying it round with them.
+- the **body**: every sub-cell shaded (lit from the upper left, with a cool moonlit rim,
+  darker deep inside the crown and in screen-space crevices between boughs), with soft,
+  anti-aliased edges. The scene upsamples it smoothly to pixels and paints it under the
+  characters, so the tree has no blocks and its outline is ragged, not stair-stepped.
+- the **characters**: each cell takes the sample in front of it, and draws thin strokes along
+  the bough's axis and its branchlets as seen on screen, with short needle marks. They are
+  densest where the light falls and sparse in the shade, so the body shows through there.
+
+The lighting is worked out per frame in the world, so as the tree turns its branches move
+through the light rather than carrying it round with them.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 
 from ascii_render import FIRST, N_GLYPHS
@@ -33,11 +38,13 @@ def _bgr(r, g, b):
     return np.array([b, g, r], np.float32)
 
 
-GREENS = np.array([_bgr(10, 54, 42), _bgr(18, 84, 48), _bgr(30, 120, 56), _bgr(46, 156, 62),
-                   _bgr(80, 192, 72), _bgr(164, 228, 104)], np.float32)
-TEAL = _bgr(30, 120, 110)
-OLIVE = _bgr(120, 160, 40)
-MOONLIT = _bgr(150, 200, 255)
+# Deep, low-saturation fir greens, shadow to highlight.
+GREENS = np.array([_bgr(2, 8, 7), _bgr(6, 19, 14), _bgr(13, 36, 23), _bgr(25, 59, 35),
+                   _bgr(48, 90, 52), _bgr(98, 130, 80)], np.float32)
+TEAL = _bgr(20, 62, 60)
+OLIVE = _bgr(70, 92, 36)
+MOONLIT = _bgr(110, 150, 205)
+FROST = _bgr(170, 200, 190)
 BARK = [_bgr(70, 40, 18), _bgr(112, 70, 34), _bgr(152, 100, 54)]
 WOOD = [_bgr(110, 62, 28), _bgr(160, 100, 52), _bgr(200, 140, 80)]
 METAL = _bgr(150, 158, 172)
@@ -45,6 +52,8 @@ SOIL = _bgr(70, 46, 30)
 
 K_NEEDLE, K_BRANCH, K_VALLEY, K_HEM, K_TRUNK, K_TUB, K_RIM, K_SOIL, K_BAND = range(9)
 FOLIAGE_KINDS = (K_NEEDLE, K_BRANCH, K_VALLEY, K_HEM)
+
+SX, SY = 2, 3            # sub-cells per character cell (across, down) for the body raster
 
 
 def _g(ch: str) -> int:
@@ -89,7 +98,8 @@ RIM = np.array([-0.85, 0.35, 0.4], np.float32) / np.linalg.norm([-0.85, 0.35, 0.
 
 @dataclass
 class Raster:
-    """The tree as seen by the camera right now: one sample per covered cell."""
+    """The tree as seen by the camera right now: one sample per covered cell, plus the
+    body at sub-cell resolution over the cell box (r0, c0, nr, nc)."""
     mask: np.ndarray        # (R, C) bool
     zbuf: np.ndarray        # (R, C) depth of the front sample (inf where empty)
     rr: np.ndarray          # occupied cells...
@@ -97,44 +107,33 @@ class Raster:
     wi: np.ndarray          # ...and the sample in front at each
     chars: np.ndarray       # (n,) glyph index (bold added)
     colors: np.ndarray      # (n, 3)
-    bg: np.ndarray          # (n, 3)
-    edge: np.ndarray        # (n,) on the silhouette
     hw: np.ndarray          # (R,) silhouette half-width per row, in columns (-1 = none)
     top_row: int
     bottom_row: int
-    version: int
+    version: object
+    box: tuple = (0, 0, 0, 0)          # (r0, c0, nr, nc) in cells
+    body: np.ndarray | None = None     # (nr*SY, nc*SX, 3) premultiplied by alpha
+    alpha: np.ndarray | None = None    # (nr*SY, nc*SX)
+    sub_up: np.ndarray | None = None   # how much each sub-cell faces up (snow), 0..1
+    sub_thr: np.ndarray | None = None  # snow threshold per sub-cell
 
 
 class TreeModel:
-    TIERS = 7
-    # (top, hem) heights as fractions from the top of the foliage, hem radius as a fraction
-    # of the foliage height, branches per tier
-    FRAC_TOP = (0.00, 0.11, 0.24, 0.38, 0.52, 0.66, 0.80)
-    FRAC_HEM = (0.17, 0.31, 0.45, 0.59, 0.73, 0.87, 1.00)
-    R_HEM = (0.13, 0.21, 0.28, 0.35, 0.42, 0.48, 0.54)
-    BRANCHES = (7, 9, 11, 12, 14, 15, 17)
-    FLARE = 1.35               # skirt profile: >1 flares out towards the hem
+    TIERS = 7                  # height bands of whorls (they lock in one by one as it forms)
+    WHORLS = 20
+    R_BASE = 0.54              # radius at the bottom, as a fraction of the foliage height
+    SPACING = 0.19             # sample spacing on the boughs, world units
 
     def __init__(self, height: float = 30.0, seed: int = 7):
         rng = np.random.default_rng(seed)
         self.H = H = height
-        self.y_bot = 12.0                    # foliage hem height at the bottom
+        self.y_bot = 12.0                    # lowest bough tips
         self.y_top = self.y_bot + H
         self.tub_r, self.tub_h = 4.9, 3.5
-        tiers = []
-        for i in range(self.TIERS):
-            yt = self.y_top - self.FRAC_TOP[i] * H
-            yh = self.y_top - self.FRAC_HEM[i] * H
-            rh = self.R_HEM[i] * H
-            tiers.append([yt, yh, 0.0, rh, self.BRANCHES[i], float(rng.uniform(0, 2 * math.pi))])
-        for i in range(1, self.TIERS):      # each tier's top tucks in under the one above
-            yt, yh_a, rt_a, rh_a = tiers[i][0], tiers[i - 1][1], tiers[i - 1][2], tiers[i - 1][3]
-            ya = tiers[i - 1][0]
-            s = (ya - yt) / max(1e-3, ya - yh_a)
-            tiers[i][2] = 0.35 * (rt_a + (rh_a - rt_a) * s ** self.FLARE)
-        self.tiers = tiers
+        self.RB = self.R_BASE * H
 
-        parts = [self._foliage(rng), self._trunk_and_tub(rng)]
+        boughs = self._plan_boughs(rng)
+        parts = [self._foliage(boughs, rng), self._core(rng), self._trunk_and_tub(rng)]
         f = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
         self.P, self.N, self.Ts, self.Tp, self.Tn = f["P"], f["N"], f["Ts"], f["Tp"], f["Tn"]
         self.kind, self.tier, self.s = f["kind"], f["tier"], f["s"]
@@ -143,11 +142,27 @@ class TreeModel:
         self.ao, self.bh = f["ao"], f["bh"]
         self.n = len(self.kind)
         self.up = self.N[:, 1].copy()
-        # Snow settles first on the outer ends of the branches, then creeps inwards.
-        lobe = f["lobe"]
-        self.snow_thr = (0.06 + 0.55 * (1 - lobe) ** 0.7 + 0.35 * (1 - self.s) + 0.15 * _hash(self.n, seed + 9))
+        # The crown's own normal (its cone, not the bough): shading with both rounds the
+        # whole tree into one lit volume as well as modelling each spray.
+        ph = np.arctan2(self.P[:, 2], self.P[:, 0])
+        self.Nc = _norm(np.stack([np.cos(ph), np.full(self.n, 0.55), np.sin(ph)], 1)).astype(np.float32)
+        # Snow settles first on the tops of the outer sprays, then creeps inwards.
+        self.snow_thr = (0.06 + 0.5 * (1 - self.s) ** 0.7 + 0.25 * f["lat"] + 0.15 * _hash(self.n, seed + 9))
         self.snow_thr = np.where(np.isin(self.kind, (K_RIM, K_SOIL)), 0.3, self.snow_thr).astype(np.float32)
         self.foliage = np.isin(self.kind, FOLIAGE_KINDS)
+
+        # Height bands, in the shape the scene expects: (top, lowest tip, radius at the top,
+        # widest tip, boughs, 0), top band first.
+        tiers = []
+        for i in range(self.TIERS):
+            sel = [b for b in boughs if b["band"] == i]
+            yt = self.y_top - i / self.TIERS * H
+            yh = min(b["y_tip"] for b in sel)
+            rh = max(b["Rt"] for b in sel)
+            tiers.append([yt, yh, float(self.envelope(yt)[0]), rh, len(sel), 0.0])
+        self.tiers = tiers
+        self.R_HEM = tuple(t[3] / H for t in tiers)
+
         # Build order: tub and trunk first, then the foliage from the bottom up.
         y = self.P[:, 1]
         j = _hash(self.n, seed + 3)
@@ -159,93 +174,134 @@ class TreeModel:
 
     # ------------------------------------------------------------ geometry
 
-    def _surface(self, phi, s, tier):
-        T = np.asarray(self.tiers, np.float64)[tier]
-        yt, yh, rt, rh, nb, off = (T[:, k] for k in range(6))
-        w = np.abs(np.cos(nb * (phi - off) / 2))
-        lobe = w ** 0.6
-        rho = (rt + (rh - rt) * s ** self.FLARE) * (1 + 0.2 * s ** 2 * (lobe - 0.55))
-        y = yt - (yt - yh) * s + 0.8 * s ** 3 * (1 - lobe) - 1.0 * s ** 4 * lobe
-        return np.stack([rho * np.cos(phi), y, rho * np.sin(phi)], 1), lobe
-
     def envelope(self, y):
-        """Mean outer radius of the foliage at height y (no branch lobes)."""
+        """Mean outer radius of the crown at height y (where the bough tips reach)."""
         y = np.atleast_1d(np.asarray(y, np.float64))
+        u = (self.y_top - y) / self.H
+        ok = (u >= 0) & (u <= 1)
         out = np.zeros_like(y)
-        for yt, yh, rt, rh, _nb, _off in self.tiers:
-            s = (yt - y) / max(1e-3, yt - yh)
-            ok = (s >= 0) & (s <= 1)
-            out[ok] = np.maximum(out[ok], rt + (rh - rt) * s[ok] ** self.FLARE)
+        uu = u[ok]
+        out[ok] = self.RB * uu ** 0.9 * (1 + 0.03 * np.sin(uu * 11.0))
         return out
 
-    def _foliage(self, rng):
-        PHI, S, TI = [], [], []
-        for i, (yt, yh, rt, rh, _nb, _off) in enumerate(self.tiers):
-            slant = math.hypot(rh - rt, yt - yh)
-            ns = int(slant / 0.36) + 2
-            for j in range(ns):
-                s = min(1.0, (j + 0.5 * rng.random()) / (ns - 1))
-                rho = max(0.3, rt + (rh - rt) * s ** self.FLARE)
-                nphi = max(10, int(2 * math.pi * rho / 0.34))
-                PHI.append((np.arange(nphi) + 0.6 * rng.random(nphi)) / nphi * 2 * math.pi)
-                S.append(np.full(nphi, s))
-                TI.append(np.full(nphi, i))
-        phi, s, tier = np.concatenate(PHI), np.concatenate(S), np.concatenate(TI)
-        P, lobe = self._surface(phi, s, tier)
-        e = 1e-3
-        Ts = self._surface(phi, np.minimum(s + e, 1.0), tier)[0] - self._surface(phi, np.maximum(s - e, 0), tier)[0]
-        Tp = self._surface(phi + e, s, tier)[0] - self._surface(phi - e, s, tier)[0]
-        Ts, Tp = _norm(Ts), _norm(Tp)
-        N = _norm(np.cross(Tp, Ts))
-        out = N[:, 0] * np.cos(phi) + N[:, 2] * np.sin(phi) + N[:, 1]
-        N[out < 0] *= -1
-        # Downward-facing undersides never show from above: drop them. The rest goes all
-        # the way round, since the tree turns (the far side is culled per frame).
-        keep = N[:, 1] > -0.6
-        P, N, Ts, Tp, phi, s, tier, lobe = (a[keep] for a in (P, N, Ts, Tp, phi, s, tier, lobe))
+    def _plan_boughs(self, rng) -> list[dict]:
+        """Where every bough goes: loose whorls, top to bottom, plus smaller ones between."""
+        H, out = self.H, []
+        us = np.linspace(0.035, 1.0, self.WHORLS)
+        us[1:-1] += rng.uniform(-0.012, 0.012, self.WHORLS - 2)
+
+        def add(u, phi, scale):
+            u = float(min(1.0, max(0.02, u)))
+            y_tip = self.y_top - u * H
+            Rt = max(0.45, float(self.envelope(y_tip)[0]) * scale)
+            droop = 0.25 + 3.4 * u ** 1.3
+            out.append({"u": u, "phi": phi, "y_tip": y_tip, "Rt": Rt, "droop": droop,
+                        "W": float(np.clip(0.36 * Rt, 0.3, 3.1) * rng.uniform(0.85, 1.15)),
+                        "band": min(self.TIERS - 1, int(u * self.TIERS)),
+                        "hue": float(rng.random())})
+
+        for k, u in enumerate(us):
+            nb = int(round(3 + 5.5 * u ** 0.7)) + int(rng.integers(0, 2))
+            phase = rng.uniform(0, 2 * math.pi)
+            for b in range(nb):
+                add(u, phase + 2 * math.pi * (b + rng.uniform(-0.22, 0.22)) / nb, rng.uniform(0.86, 1.08))
+            if k + 1 < len(us):                              # smaller boughs filling in between
+                for _ in range(int(rng.integers(1, 3 + int(2 * u)))):
+                    add(u + (us[k + 1] - u) * rng.uniform(0.3, 0.7), rng.uniform(0, 2 * math.pi),
+                        rng.uniform(0.55, 0.8))
+        return out
+
+    def _foliage(self, boughs: list[dict], rng):
+        """Every bough as a drooping, arched spray of needles with a herringbone of branchlets."""
+        sp = self.SPACING
+        cols = {k: [] for k in ("P", "N", "Ts", "Tp", "Tn", "s", "lat", "tier", "q", "ao", "bh")}
+        for b in boughs:
+            phi, Rt, D, W, u = b["phi"], b["Rt"], b["droop"], b["W"], b["u"]
+            r0 = 0.25 + 0.15 * u
+            Lr = Rt - r0
+            c1 = 0.18 * Lr * (1 - u) + 0.1                  # young boughs set off upwards
+            curl = 0.45 * D * u                              # old ones lift their tips again
+            c2 = c1 + D + curl
+            y_a = b["y_tip"] + D
+            arc = math.hypot(Lr, D + 0.5 * c1)
+            ns = max(4, int(arc / sp) + 1)
+            nt = max(3, int(2 * W / sp) + 1)
+            s = (np.arange(ns)[:, None] + 0.5 + rng.uniform(-0.35, 0.35, (ns, nt))) / ns
+            t = np.linspace(-1, 1, nt)[None, :] + rng.uniform(-0.4, 0.4, (ns, nt)) / nt
+            s, t = s.ravel().clip(0.0, 1.0), t.ravel().clip(-1, 1)
+            # Width along the spray: narrow at the trunk, widest past the middle, to a point.
+            w = (s ** 0.45 * (1 - s) ** 0.35) / 0.62
+            q = (s * arc - np.abs(t) * W * 0.9) / 0.55        # branchlet rows (herringbone)
+            notch = 1 - 0.28 * np.mod(q, 1.0)                # ragged, toothed edges
+            keep = (np.abs(t) <= w * notch) & (s > 0.04)
+            s, t, q = s[keep], t[keep], q[keep]
+            lat = t * W
+            n = len(s)
+            cp, sn = math.cos(phi), math.sin(phi)
+            rho = r0 + Lr * s
+            y = y_a + c1 * s - c2 * s ** 2 + curl * s ** 6
+            arch = 0.32
+            y = y - arch * lat ** 2 / W + rng.normal(0, 0.05, n)
+            P = np.stack([rho * cp - lat * sn, y, rho * sn + lat * cp], 1)
+            dy = c1 - 2 * c2 * s + 6 * curl * s ** 5
+            T = _norm(np.stack([np.full(n, Lr * cp), dy, np.full(n, Lr * sn)], 1))
+            B = np.tile([-sn, 0.0, cp], (n, 1))
+            N = _norm(np.cross(B, T))
+            N = _norm(N + B * (2 * arch * lat / W)[:, None] * np.abs(N[:, 1:2]))
+            N[(N[:, 0] * cp + N[:, 2] * sn + N[:, 1]) < 0] *= -1
+            side = np.sign(lat + 1e-6)[:, None]
+            cols["P"].append(P)
+            cols["N"].append(N)
+            cols["Ts"].append(T)
+            cols["Tp"].append(B)
+            cols["Tn"].append(_norm(T * 0.75 + B * side * 0.66))
+            cols["s"].append(s)
+            cols["lat"].append(np.abs(t))
+            cols["tier"].append(np.full(n, b["band"]))
+            cols["q"].append(q)
+            # Deep in the crown it's dark; the outer sprays catch the light.
+            cols["ao"].append((0.28 + 0.72 * s ** 0.8) * (1 - 0.18 * t ** 2))
+            cols["bh"].append(np.full(n, b["hue"]))
+        P, N, Ts, Tp, Tn, s, lat, tier, q, ao, bh = (np.concatenate(cols[k]) for k in
+                                                       ("P", "N", "Ts", "Tp", "Tn", "s", "lat", "tier", "q", "ao", "bh"))
+        keep = N[:, 1] > -0.6                                 # undersides never show from above
+        P, N, Ts, Tp, Tn, s, lat, tier, q, ao, bh = (a[keep] for a in (P, N, Ts, Tp, Tn, s, lat, tier, q, ao, bh))
         n = len(s)
-
-        T = np.asarray(self.tiers)[tier]
-        nb, off = T[:, 4], T[:, 5]
-        u = (phi - off) * nb / (2 * math.pi)
-        a = 2 * (u - np.round(u))                       # -1..1 across a branch, 0 on its midline
-        side = np.sign(a)
-        h = _hash(n, 11)
-        slant = np.hypot(T[:, 3] - T[:, 2], T[:, 0] - T[:, 1])
-        rho = np.hypot(P[:, 0], P[:, 2])
-        # Rows of drooping branch tips: scalloped contour lines running round each tier,
-        # parallel to its hem (arching up between branches), a couple of units apart.
-        q = s * slant + 1.0 * np.abs(a) ** 1.5 + 0.9 * tier
-        band = (np.mod(q / 2.3, 1.0) < 0.36) & (s > 0.3)
-        k = 1.5 * np.sqrt(np.abs(a)) * nb / (math.pi * np.maximum(rho, 0.5))
-        Tn = _norm(Tp - (side * k)[:, None] * Ts)       # along the contour
-
         kind = np.full(n, K_NEEDLE, np.int8)
-        kind[np.abs(a) > 0.8] = K_VALLEY
-        kind[s > 0.91] = K_HEM
-        band &= kind != K_VALLEY
-        stroke = np.where(band, np.where(np.abs(a) < 0.16, 2, 1), 0)
-        stroke = np.where(kind == K_HEM, np.where(np.abs(a) < 0.17, 2, 1), stroke).astype(np.int8)
-
-        # Shading (see _shade, done per frame since the tree turns under a fixed light):
-        # ambient occlusion in the valleys and in the band right under each tier above.
-        ao = 0.70 + 0.30 * lobe
-        for i in range(1, self.TIERS):
-            yh_a, rh_a = self.tiers[i - 1][1], self.tiers[i - 1][3]
-            sel = (tier == i)
-            below = yh_a - P[:, 1]
-            rho = np.hypot(P[:, 0], P[:, 2])
-            under = sel & (below > -0.6) & (below < 4.5) & (rho < rh_a * 1.04)
-            ao[under] *= 0.18 + 0.82 * np.clip(below[under] / 4.5, 0, 1) ** 0.7
-        ao *= 0.85 + 0.15 * s
-        # Each branch is a slightly different green, from blue-ish to yellow-ish.
-        bh = np.mod(np.round(u) * 0.6180339 + tier * 0.37, 1.0)
+        kind[s > 0.88] = K_HEM
+        kind[(lat < 0.09) & (s < 0.97)] = K_BRANCH           # the bough's own stem
+        stroke = (np.mod(q, 1.0) < 0.34).astype(np.int8)     # on a branchlet
         z3 = np.zeros((n, 3), np.float32)
         return {"P": P.astype(np.float32), "N": N.astype(np.float32), "Ts": Ts.astype(np.float32),
                 "Tp": Tp.astype(np.float32), "Tn": Tn.astype(np.float32), "kind": kind,
                 "tier": tier.astype(np.int8), "s": s.astype(np.float32), "stroke": stroke,
-                "hash": h, "col": z3, "bg": z3.copy(), "lobe": lobe.astype(np.float32),
+                "hash": _hash(n, 11), "col": z3, "bg": z3.copy(), "lat": lat.astype(np.float32),
                 "ao": ao.astype(np.float32), "bh": bh.astype(np.float32)}
+
+    def _core(self, rng):
+        """A dim inner cone, so the gaps between boughs look into shadow, not through."""
+        P = []
+        for y in np.arange(self.y_bot + 0.6, self.y_top - 1.5, 0.3):
+            r = 0.5 * float(self.envelope(y)[0])
+            if r < 0.3:
+                continue
+            n = max(8, int(2 * math.pi * r / 0.3))
+            phi = (np.arange(n) + rng.random(n)) / n * 2 * math.pi
+            P.append(np.stack([r * np.cos(phi), np.full(n, y), r * np.sin(phi)], 1))
+        P = np.concatenate(P)
+        n = len(P)
+        phi = np.arctan2(P[:, 2], P[:, 0])
+        out = np.stack([np.cos(phi), np.zeros(n), np.sin(phi)], 1)
+        N = _norm(out + np.array([0.0, 0.6, 0.0]))
+        Tp = np.stack([-np.sin(phi), np.zeros(n), np.cos(phi)], 1)
+        u = (self.y_top - P[:, 1]) / self.H
+        z3 = np.zeros((n, 3), np.float32)
+        return {"P": P.astype(np.float32), "N": N.astype(np.float32), "Ts": _norm(out - [0, 1.5, 0]).astype(np.float32),
+                "Tp": Tp.astype(np.float32), "Tn": Tp.astype(np.float32), "kind": np.full(n, K_VALLEY, np.int8),
+                "tier": np.clip((u * self.TIERS).astype(int), 0, self.TIERS - 1).astype(np.int8),
+                "s": np.full(n, 0.15, np.float32), "stroke": np.zeros(n, np.int8), "hash": _hash(n, 13),
+                "col": z3, "bg": z3.copy(), "lat": np.zeros(n, np.float32),
+                "ao": np.full(n, 0.32, np.float32), "bh": _hash(n, 17)}
 
     def _trunk_and_tub(self, rng):
         P, N, Ts, Tp, kind = [], [], [], [], []
@@ -260,16 +316,17 @@ class TreeModel:
             Ts.append(np.tile([0.0, -1.0, 0.0], (n, 1)))
             kind.append(np.full(n, k, np.int8))
 
-        for y in np.arange(self.tub_h - 0.2, self.y_bot + 2.0, 0.4):      # trunk
-            ring(1.4, y, K_TRUNK)
-        for y in np.arange(0.05, self.tub_h, 0.36):                         # tub, slightly flared
+        for y in np.arange(self.tub_h - 0.2, self.y_bot + 2.0, 0.3):      # trunk
+            ring(1.4, y, K_TRUNK, step=0.22)
+        for y in np.arange(0.05, self.tub_h, 0.24):                         # tub, slightly flared
             r = 4.4 + 0.5 * y / self.tub_h
             band = 0.5 < y < 0.95 or 2.45 < y < 2.9
-            ring(r, y, K_BAND if band else K_TUB)
+            ring(r, y, K_BAND if band else K_TUB, step=0.22)
         for dr in (0.0, 0.25, 0.5):                                         # rim
-            ring(self.tub_r + 0.05 - dr * 0.4, self.tub_h + 0.1, K_RIM, normal=np.array([0.0, 1.0, 0.0]))
-        for r in np.arange(0.3, self.tub_r - 0.35, 0.3):                    # soil
-            ring(r, self.tub_h - 0.15, K_SOIL, step=0.32, normal=np.array([0.0, 1.0, 0.0]))
+            ring(self.tub_r + 0.05 - dr * 0.4, self.tub_h + 0.1, K_RIM, step=0.22,
+                 normal=np.array([0.0, 1.0, 0.0]))
+        for r in np.arange(0.3, self.tub_r - 0.35, 0.22):                   # soil
+            ring(r, self.tub_h - 0.15, K_SOIL, step=0.24, normal=np.array([0.0, 1.0, 0.0]))
         P, N, Ts, Tp, kind = (np.concatenate(a) for a in (P, N, Ts, Tp, kind))
         n = len(kind)
         h = _hash(n, 21)
@@ -285,11 +342,12 @@ class TreeModel:
             bg[sel] = back
         dark = (kind == K_TUB) & slat
         col[dark] = WOOD[0] * 1.2
+        bg[dark] *= 0.8
         stroke = np.where(kind == K_TUB, slat, h < 0.5).astype(np.int8)
         return {"P": P.astype(np.float32), "N": N.astype(np.float32), "Ts": Ts.astype(np.float32),
                 "Tp": Tp.astype(np.float32), "Tn": Ts.astype(np.float32), "kind": kind,
                 "tier": np.full(n, -1, np.int8), "s": np.zeros(n, np.float32), "stroke": stroke,
-                "hash": h, "col": col, "bg": bg, "lobe": np.zeros(n, np.float32),
+                "hash": h, "col": col, "bg": bg, "lat": np.zeros(n, np.float32),
                 "ao": np.ones(n, np.float32), "bh": np.zeros(n, np.float32)}
 
     # ------------------------------------------------------------ decorations
@@ -311,9 +369,10 @@ class TreeModel:
         return pts[idx].astype(np.float32), ((uu[idx] - u0) / (u1 - u0)).astype(np.float32)
 
     def surface_points(self, n: int, seed: int, min_gap: float, s_range=(0.3, 0.9)):
-        """Spots on the branches (not in the valleys) for ornaments and sparkles, spaced out."""
+        """Spots out on the boughs (not deep in the crown) for ornaments and sparkles, spaced out."""
         rng = np.random.default_rng(seed)
-        cand = np.nonzero((self.kind == K_NEEDLE) & (self.s > s_range[0]) & (self.s < s_range[1]))[0]
+        outer = self.rho >= 0.78 * self.envelope(self.P[:, 1])
+        cand = np.nonzero((self.kind == K_NEEDLE) & (self.s > s_range[0]) & (self.s < s_range[1]) & outer)[0]
         rng.shuffle(cand)
         chosen: list[int] = []
         pts = np.empty((0, 3), np.float32)
@@ -331,67 +390,76 @@ class TreeModel:
     # ------------------------------------------------------------ raster
 
     def _shade(self, wi: np.ndarray, spin: float):
-        """Glyph and background colours of samples `wi`, lit by the fixed key light from the
-        upper left and the cool moonlit rim, with the tree turned by `spin`."""
+        """(glyph colours, body colours, luminance 0..1) of samples `wi`, lit by the fixed key
+        light from the upper left and the cool moonlit rim, with the tree turned by `spin`."""
         Ll, Rl = _rot_y(LIGHT, -spin), _rot_y(RIM, -spin)          # the lights, in the tree's frame
         N = self.N[wi]
         d = np.clip(N @ Ll, -1, 1)
         fol = self.foliage[wi]
-        colors = np.empty((len(wi), 3), np.float32)
-        bg = np.empty((len(wi), 3), np.float32)
+        n = len(wi)
+        glyph = np.empty((n, 3), np.float32)
+        body = np.empty((n, 3), np.float32)
+        lum = np.empty(n, np.float32)
         nf = np.flatnonzero(~fol)                        # trunk and tub
         if len(nf):
-            lit = (0.45 + 0.55 * np.clip(d[nf], 0, 1))[:, None]
-            colors[nf] = self.col[wi[nf]] * lit
-            bg[nf] = self.bg[wi[nf]] * lit
+            lit = 0.45 + 0.55 * np.clip(d[nf], 0, 1)
+            glyph[nf] = self.col[wi[nf]] * lit[:, None]
+            body[nf] = self.bg[wi[nf]] * lit[:, None]
+            lum[nf] = lit
         f = np.flatnonzero(fol)
         if len(f):
             w = wi[f]
-            idx = np.clip((0.4 + 4.6 * (0.5 + 0.5 * d[f])) * self.ao[w] + (self.hash[w] - 0.5) * 0.4, 0, 5)
+            dc = self.Nc[w] @ Ll
+            diff = np.clip((0.4 * d[f] + 0.6 * dc + 0.05) / 0.78, 0, 1)
+            # Needle texture: the branchlets catch the light, the gaps between them don't.
+            tex = np.where(self.stroke[w] > 0, 0.4, -0.45) * (0.4 + 0.6 * diff) + (self.hash[w] - 0.5) * 0.9
+            idx = np.clip((0.3 + 4.5 * diff ** 1.7) * self.ao[w] + tex, 0, 4.8)
             bh = self.bh[w]
             tint = np.where(bh[:, None] < 0.5, TEAL, OLIVE)
-            tm = (np.abs(bh - 0.5) * 2)[:, None]
-            shade = _ramp(idx)
-            shade += (tint - shade) * (0.18 * tm)
-            glyph = _ramp(np.clip(idx + 0.9, 0, 5))
-            glyph += (tint - glyph) * (0.14 * tm)
-            glyph += MOONLIT * (0.22 * np.clip(N[f] @ Rl, 0, 1) ** 2)[:, None]
-            c = np.minimum(glyph * 1.06, 255)
-            b = shade * 0.34
+            tm = (np.abs(bh - 0.5) * 2)[:, None] * 0.12
+            rim = (np.clip(N[f] @ Rl, 0, 1) ** 2)[:, None]
+            b = _ramp(idx)
+            b += (tint - b) * tm
+            b += MOONLIT * (0.07 * rim)
+            g = _ramp(np.clip(idx + 0.8, 0, 5))
+            g += (tint - g) * tm
+            g += MOONLIT * (0.16 * rim)
             k = self.kind[w]
             v = k == K_VALLEY
-            b[v] *= 0.72
-            c[v] *= 0.7
-            hm = k == K_HEM
-            c[hm] = np.minimum(c[hm] * 1.3 + 12, 255)
-            b[hm] *= 1.1
-            colors[f] = c
-            bg[f] = b
-        return colors, bg
+            b[v] *= 0.7
+            g[v] *= 0.6
+            hm = k == K_HEM                                  # frosty young tips
+            g[hm] += (FROST - g[hm]) * (0.12 * (idx[hm] / 4.8))[:, None]
+            glyph[f] = np.minimum(g, 255)
+            body[f] = b
+            lum[f] = idx / 4.8
+        return glyph, body, lum
 
     def rasterize(self, cam: Camera, R: int, C: int, spin: float = 0.0) -> Raster:
-        """Z-buffer the tree, turned by `spin` radians about its axis, into the grid."""
+        """Z-buffer the tree, turned by `spin` radians about its axis, into `SX` x `SY`
+        sub-cells per character cell: the body comes from all of them, each cell's glyph from
+        the nearest of its own."""
         yaw = cam._last[0] + spin                       # turning the tree = orbiting the camera
         pitch = cam.BASE_PITCH + cam._last[1]
         cy, sy, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
         view = np.array([-cp * sy, sp, -cp * cy], np.float32)     # towards the camera, tree frame
         sub = np.flatnonzero(self.N @ view > -0.42)     # the far side can't win a cell anyway
         col, row, depth = cam.project(self.P[sub], yaw=yaw)
-        ci, ri = np.floor(col).astype(np.intp), np.floor(row).astype(np.intp)
-        ok = (ci >= 0) & (ci < C) & (ri >= 0) & (ri < R)
-        ids = np.nonzero(ok)[0]
-        flat = (ri[ids] * C + ci[ids]).astype(np.int64)
+        Rs, Cs = R * SY, C * SX
+        ci, ri = np.floor(col * SX).astype(np.intp), np.floor(row * SY).astype(np.intp)
+        ok = (ci >= 0) & (ci < Cs) & (ri >= 0) & (ri < Rs)
+        ids = np.flatnonzero(ok)
+        flat = (ri[ids] * Cs + ci[ids]).astype(np.int64)
         d = depth[ids]
-        dq = ((d - d.min()) * (60000.0 / max(1e-6, float(np.ptp(d))))).astype(np.int64)
-        order = np.argsort(flat * 65536 + dq)          # by cell, nearest first within each
-        sf = flat[order]
-        first = np.concatenate([[0], np.flatnonzero(sf[1:] != sf[:-1]) + 1])
-        win_flat = np.full(R * C, -1, np.intp)
-        win_flat[sf[first]] = ids[order[first]]
-        win = win_flat.reshape(R, C)
-        # Fill pinholes: an empty cell between two covered ones takes its neighbour's sample.
-        m = win >= 0
-        for axis in (1, 0):
+        dq = ((d - d.min()) * (1_000_000.0 / max(1e-6, float(np.ptp(d))))).astype(np.int64)
+        BITS = 22
+        big = np.iinfo(np.int64).max
+        zk = np.full(Rs * Cs, big, np.int64)
+        np.minimum.at(zk, flat, (dq << BITS) | ids)     # nearest sample in each sub-cell
+        win = np.where(zk != big, zk & ((1 << BITS) - 1), -1).reshape(Rs, Cs)
+        # Fill pinholes: an empty sub-cell between two covered ones takes its neighbour's sample.
+        for axis in (1, 0, 1):
+            m = win >= 0
             a = np.roll(win, 1, axis)
             b = np.roll(win, -1, axis)
             hole = ~m & (a >= 0) & (b >= 0)
@@ -400,77 +468,122 @@ class TreeModel:
             else:
                 hole[0, :] = hole[-1, :] = False
             win[hole] = np.where(depth[a[hole]] < depth[b[hole]], a[hole], b[hole])
-            m = win >= 0
+        m = win >= 0
+        if not m.any():                                 # nothing of the tree in view
+            e = np.zeros(0, np.intp)
+            return Raster(np.zeros((R, C), bool), np.full((R, C), np.inf, np.float32), e, e, e, e,
+                          np.zeros((0, 3), np.float32), np.full(R, -1, np.int32), 0, R - 1, cam.version)
+
+        # The box of cells the tree covers (plus a margin for the soft edges).
+        rows_any = np.flatnonzero(m.any(1))
+        cols_any = np.flatnonzero(m.any(0))
+        r0 = max(0, rows_any[0] // SY - 1)
+        r1 = min(R, rows_any[-1] // SY + 2)
+        c0 = max(0, cols_any[0] // SX - 1)
+        c1 = min(C, cols_any[-1] // SX + 2)
+        nr, nc = r1 - r0, c1 - c0
+        win = win[r0 * SY:r1 * SY, c0 * SX:c1 * SX]
+        m = m[r0 * SY:r1 * SY, c0 * SX:c1 * SX]
+        sr, sc = np.nonzero(m)
+        sw = win[sr, sc]                                # winners, indexing `sub`
+        swi = sub[sw]                                   # ...and as sample ids
+        D = np.full(m.shape, np.inf, np.float32)
+        D[sr, sc] = depth[sw]
+
+        # ---- the body, at sub-cell resolution
+        _, sbody, _ = self._shade(swi, spin)
+        body = np.zeros(m.shape + (3,), np.float32)
+        body[sr, sc] = sbody
+        mf = m.astype(np.float32)
+        # Screen-space occlusion: whatever sits behind its neighbourhood is in a crevice
+        # between boughs (or under the whorl above) and gets less light.
+        Dz = np.where(m, D, 0).astype(np.float32)
+        wsum = cv2.GaussianBlur(mf, (0, 0), 5.0) + 1e-4
+        near = cv2.GaussianBlur(Dz, (0, 0), 5.0) / wsum
+        wsum2 = cv2.GaussianBlur(mf, (0, 0), 1.6) + 1e-4
+        near2 = cv2.GaussianBlur(Dz, (0, 0), 1.6) / wsum2
+        occ = np.clip(1.0 - 0.24 * (Dz - near) - 0.32 * (Dz - near2), 0.22, 1.15)
+        body *= occ[..., None]
+        # Soft, anti-aliased edges: blur colour and coverage together (premultiplied).
+        alpha = cv2.GaussianBlur(mf, (0, 0), 0.45)
+        body = cv2.GaussianBlur(body, (0, 0), 0.45)
+        sub_up = np.zeros(m.shape, np.float32)
+        snow_ok = self.foliage[swi] | np.isin(self.kind[swi], (K_RIM, K_SOIL))
+        sub_up[sr, sc] = np.where(snow_ok, np.clip(self.up[swi], 0, 1), 0)
+        sub_thr = np.ones(m.shape, np.float32)
+        sub_thr[sr, sc] = self.snow_thr[swi]
+
+        # ---- the cells: each takes the nearest of its sub-cells
+        Dc = D.reshape(nr, SY, nc, SX).transpose(0, 2, 1, 3).reshape(nr, nc, SY * SX)
+        Wc = win.reshape(nr, SY, nc, SX).transpose(0, 2, 1, 3).reshape(nr, nc, SY * SX)
+        cover = np.isfinite(Dc).sum(2)
+        pick = np.argmin(Dc, axis=2)
+        cmask = cover > 0
+        rr_l, cc_l = np.nonzero(cmask)
+        wl = Wc[rr_l, cc_l, pick[rr_l, cc_l]]
+        rr, cc = rr_l + r0, cc_l + c0
+        wi = sub[wl]
+        mask = np.zeros((R, C), bool)
+        mask[rr, cc] = True
         zbuf = np.full((R, C), np.inf, np.float32)
-        rr, cc = np.nonzero(m)
-        wl = win[rr, cc]                                # winners, indexing `sub`
         zbuf[rr, cc] = depth[wl]
-        wi = sub[wl]                                    # ...and as sample ids
+        solid = cover[rr_l, cc_l] >= (SX * SY) // 2   # enough of the cell is tree for a glyph
 
-        # Silhouette: cells with an empty 4-neighbour.
-        pad = np.pad(m, 1)
-        inner = pad[:-2, 1:-1] & pad[2:, 1:-1] & pad[1:-1, :-2] & pad[1:-1, 2:]
-        edge = ~inner[rr, cc]
-
+        # ---- glyphs
         kind = self.kind[wi]
-        stroke = self.stroke[wi] > 0
         h = self.hash[wi]
+        s = self.s[wi]
+        colors, _, lum = self._shade(wi, spin)
+        pc, pr = col[wl], row[wl]
 
         def angle(T):
-            c1, r1, _ = cam.project(self.P[wi] + T[wi] * 0.6, yaw=yaw)
-            return np.degrees(np.arctan2((r1 - row[wl]) * 14.0, (c1 - col[wl]) * 8.0))
+            c1_, r1_, _ = cam.project(self.P[wi] + T[wi] * 0.6, yaw=yaw)
+            return np.degrees(np.arctan2((r1_ - pr) * 14.0, (c1_ - pc) * 8.0))
 
         chars = np.full(len(wi), _g(" "), np.intp)
         bold = np.zeros(len(wi), bool)
         a_s, a_n, a_p = angle(self.Ts), angle(self.Tn), angle(self.Tp)
-
         code = self.stroke[wi]
-        fol = np.isin(kind, (K_NEEDLE, K_VALLEY, K_HEM))
-        vertical = np.abs(np.mod(a_s, 180.0) - 90.0) < 35
-        sel = fol & (code == 2)                          # branch tips drooping towards us
-        chars[sel] = np.where(vertical[sel], _g("v"), line_glyphs(a_s[sel]))
-        sel = (kind == K_HEM) & (code == 1)
-        chars[sel] = line_glyphs(a_p[sel], "_")
-        sel = (kind != K_HEM) & fol & (code == 1)
-        chars[sel] = line_glyphs(a_n[sel], "_")
-        bold[fol & (code > 0)] = True
-        sel = (kind == K_NEEDLE) & (code == 0)
-        chars[sel] = np.select([h[sel] < 0.16, h[sel] < 0.24], [_g("'"), _g(".")], _g(" "))
+        down = np.abs(np.mod(a_s, 360.0) - 90.0) < 30       # pointing down the screen
+
+        sel = kind == K_BRANCH                               # the bough's stem, where lit
+        show = sel & (lum > 0.3) & (h < 0.9)
+        g = line_glyphs(a_s[show], "-")
+        chars[show] = np.where(g == _g("|"), _g("!"), g)
+        bold[show & (lum > 0.72)] = True
+        sel = (kind == K_NEEDLE) | (kind == K_HEM)
+        br = sel & (code == 1) & (h < 0.05 + 0.6 * lum ** 2)  # branchlets: densest in the light
+        g = line_glyphs(a_n[br], "-")
+        chars[br] = np.where(g == _g("|"), np.where(h[br] < 0.5, _g("'"), _g("!")), g)   # end-on: short
+        nd = sel & (code == 0) & (h < 0.04 + 0.22 * lum)     # loose needles between them
+        chars[nd] = np.select([h[nd] < 0.04 + 0.2 * lum[nd], h[nd] < 0.06 + 0.3 * lum[nd]],
+                              [_g("'"), _g("`")], _g(","))
+        tip = (kind == K_HEM) & (s > 0.95)                   # the very tips
+        chars[tip & down] = _g(",")
+        tl = tip & ~down & (lum > 0.25)
+        chars[tl] = line_glyphs(a_s[tl], "-")
         sel = kind == K_VALLEY
-        chars[sel] = np.where(h[sel] < 0.14, _g(":"), _g(" "))
+        chars[sel] = np.where(h[sel] < 0.05, _g("."), _g(" "))
         sel = kind == K_TRUNK
         chars[sel] = np.where(h[sel] < 0.5, _g("|"), _g(":"))
         sel = kind == K_TUB
-        chars[sel] = np.where(stroke[sel], _g("|"), _g(":"))
-        bold[sel] = stroke[sel]
+        st = self.stroke[wi][sel] > 0
+        chars[sel] = np.where(st, _g("|"), _g(":"))
+        bold[sel] = st
         sel = (kind == K_BAND) | (kind == K_RIM)
         chars[sel], bold[sel] = line_glyphs(a_p[sel], "="), True
         sel = kind == K_SOIL
         chars[sel] = np.select([h[sel] < 0.3, h[sel] < 0.55], [_g("."), _g(",")], _g(":"))
-
-        colors, bg = self._shade(wi, spin)
-        # Outline the foliage's silhouette with strokes following its edge.
-        out = edge & np.isin(kind, (K_NEEDLE, K_VALLEY, K_BRANCH))
-        if out.any():
-            mf = m.astype(np.float32)
-            gy = np.zeros_like(mf)
-            gx = np.zeros_like(mf)
-            gy[1:-1] = (mf[2:] - mf[:-2]) / 2
-            gx[:, 1:-1] = (mf[:, 2:] - mf[:, :-2]) / 2
-            ang = np.degrees(np.arctan2(gy[rr[out], cc[out]] / 14.0, gx[rr[out], cc[out]] / 8.0)) + 90
-            chars[out] = line_glyphs(ang, "_")
-            bold[out] = True
-            colors[out] = np.minimum(colors[out] * 1.2 + 10, 255)
-            bg[out] *= 0.6
+        chars[~solid & self.foliage[wi]] = _g(" ")          # wisps at the edge: body only
 
         hw = np.full(R, -1, np.int32)
-        ct = cam.ct
-        dist = np.abs(cc + 0.5 - ct)
+        dist = np.abs(cc + 0.5 - cam.ct)
         np.maximum.at(hw, rr, np.ceil(dist).astype(np.int32))
         rows_on = np.nonzero(hw >= 0)[0]
-        return Raster(m, zbuf, rr, cc, wi, chars + bold * N_GLYPHS, colors, bg, edge, hw,
+        return Raster(mask, zbuf, rr, cc, wi, chars + bold * N_GLYPHS, colors, hw,
                       int(rows_on.min()) if len(rows_on) else 0,
-                      int(rows_on.max()) if len(rows_on) else R - 1, cam.version)
+                      int(rows_on.max()) if len(rows_on) else R - 1, cam.version,
+                      (r0, c0, nr, nc), body, alpha, sub_up, sub_thr)
 
 
 def visible(r: Raster, col: np.ndarray, row: np.ndarray, depth: np.ndarray, tol: float = 0.8):

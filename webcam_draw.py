@@ -11,7 +11,7 @@ Gestures
   Clap                                -> pop a glowing star on top
   Snap your fingers                   -> a present pops in and drops under the tree
   Open palm                           -> make it snow
-  Fist, held ~1 s                     -> the tree swirls away (reset)
+  Fist, held 3.5 s                    -> the tree swirls away (reset)
   Hand near an edge of the picture    -> the camera looks around
 
 Keys
@@ -32,15 +32,15 @@ import urllib.request
 from pathlib import Path
 
 import cv2
-import mediapipe as mp
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
 
 from ascii_render import GlyphAtlas, Grid, compose, merge_sprites
 from camera import edge_target
-from gestures import ClapDetector, Hand, HoldTimer, SnapDetector, TwirlDetector, hands_from_result
+from gestures import Hand, HoldTimer
 from hand_overlay import HandOverlay, cursor_sprites
 from sfx import Sfx
+from tracking import HandTracker
 from window_fit import WindowSizer, fit
 from xmas_scene import Scene, rgb
 
@@ -113,15 +113,17 @@ def main() -> None:
         base_options=BaseOptions(model_asset_path=str(ensure_model())),
         running_mode=vision.RunningMode.VIDEO,
         num_hands=2,
-        min_hand_detection_confidence=0.6,
-        min_hand_presence_confidence=0.6,
-        min_tracking_confidence=0.5,
+        # A little lower than the defaults, so a hand isn't dropped in the blur of a fast move.
+        min_hand_detection_confidence=0.5,
+        min_hand_presence_confidence=0.5,
+        min_tracking_confidence=0.4,
     )
     landmarker = vision.HandLandmarker.create_from_options(options)
 
     cap = cv2.VideoCapture(args.camera)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+    cap.set(cv2.CAP_PROP_FPS, 60)        # as fast as the camera goes (most give 30)
     ok, frame = cap.read()
     if not ok:
         raise SystemExit(
@@ -134,23 +136,22 @@ def main() -> None:
     rows, cols = args.scene_size[1] // ch, args.scene_size[0] // cw
     sx, sy = cols / w, rows / h            # webcam pixels -> scene cells
     atlas = GlyphAtlas(cw, ch, args.font)
-    print(f"Scene: {cols}x{rows} characters, font: {atlas.font_name}")
+    print(f"Scene: {cols}x{rows} characters, font: {atlas.font_name}, camera: {w}x{h} "
+          f"@ {cap.get(cv2.CAP_PROP_FPS):.0f} fps")
     scene = Scene(rows, cols)
     sfx = Sfx(volume=args.volume)
     if args.mute:
         sfx.toggle_mute()
     grid = Grid(rows, cols)
 
-    twirls: dict[str, TwirlDetector] = {}
-    clap = ClapDetector()
-    snaps: dict[str, SnapDetector] = {}
-    snapped: dict[str, float] = {}      # when each hand last snapped (for the webcam label)
     sizer = WindowSizer()
     overlay = HandOverlay()
     steering = True                      # hands near the edges move the camera
-    fist_hold = HoldTimer(1.2)
-    start = prev = time.monotonic()
-    last_ts = -1
+    fist_hold = HoldTimer(3.5)
+    prev = time.monotonic()
+    # Camera and hand tracking run on their own threads at the camera's frame rate; this
+    # loop draws from whatever they saw last.
+    tracker = HandTracker(cap, landmarker, (w, h))
 
     # Lay the two windows out side by side so they fit on the screen. Both can be
     # resized freely afterwards; each frame is fitted to whatever size they are.
@@ -172,42 +173,25 @@ def main() -> None:
     cv2.moveWindow(SCENE_WINDOW, cam_size[0] + 12, 40)
 
     while True:
-        ok, frame = cap.read()
-        if not ok:
+        snap, events = tracker.poll()
+        if tracker.failed:
             break
-        frame = cv2.flip(frame, 1)   # mirror so movement feels natural
-
-        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        ts = int((time.monotonic() - start) * 1000)
-        if ts <= last_ts:
-            ts = last_ts + 1
-        last_ts = ts
-        result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame), ts)
-
+        if snap is None:                 # no frame tracked yet
+            cv2.waitKey(5)
+            continue
         now = time.monotonic()
         dt = min(0.1, now - prev)
         prev = now
-        hands = hands_from_result(result, w, h)
+        hands = snap.hands
 
-        # Gestures -> scene events.
-        seen = set()
-        for hand in hands:
-            seen.add(hand.key)
-            gain = twirls.setdefault(hand.key, TwirlDetector()).update(now, hand)
-            if gain:
-                scene.add_twirl(gain, twirls[hand.key].direction)
-        for key, det in twirls.items():
-            if key not in seen:
-                det.reset()
-        for hand in hands:
-            if snaps.setdefault(hand.key, SnapDetector()).update(now, hand):
-                snapped[hand.key] = now
-                scene.spawn_present((hand.thumb[0] + hand.middle[0]) / 2 * sx)
-        for key, det in snaps.items():
-            if key not in seen:
-                det.update(now, None)
-        if clap.update(now, hands):
-            scene.pop_star()
+        # Gestures (detected on the tracking thread) -> scene events.
+        for ev in events:
+            if ev[0] == "twirl":
+                scene.add_twirl(ev[1], ev[2])
+            elif ev[0] == "snap":
+                scene.spawn_present(ev[1] * sx)
+            elif ev[0] == "clap":
+                scene.pop_star()
         if any(hd.pose == "open" for hd in hands):
             scene.snow(dt)
         if fist_hold.update(now, bool(hands) and all(hd.pose == "fist" for hd in hands)):
@@ -222,13 +206,15 @@ def main() -> None:
         scene.draw(grid)
         fist_left = fist_hold.remaining(now)
         draw_status(grid, scene, hands, fist_left)
-        sprites = merge_sprites(scene.sprites(cw, ch), cursor_sprites(hands, twirls, sx, sy, now, cw, ch))
-        out = compose(atlas, grid, sprites=sprites, under=scene.backdrop(atlas), sway=scene.sway(cw, ch))
+        sprites = merge_sprites(scene.sprites(cw, ch), cursor_sprites(hands, snap.trails, sx, sy, now, cw, ch))
+        out = compose(atlas, grid, sprites=sprites, under=scene.backdrop(atlas), sway=scene.sway(cw, ch),
+                      body=scene.tree_layer(cw, ch))
         building = scene.build < 1 or scene.dismantling
-        cam = overlay.draw(frame, result, hands, twirls, snaps, snapped, now,
+        cam = overlay.draw(snap.frame, snap.landmarks, hands, snap.trails, snap.armed, snap.snapped, now,
                            fist_progress=None if fist_left is None else 1 - fist_left / fist_hold.duration,
                            progress=scene.build if building else scene.progress,
-                           progress_label="tree" if building else "lights", steer=steer)
+                           progress_label="tree" if building else "lights", steer=steer,
+                           track_fps=snap.fps)
 
         cv2.imshow(SCENE_WINDOW, fit(out, sizer.content_size(SCENE_WINDOW)))
         cv2.imshow(WEBCAM_WINDOW, fit(cam, sizer.content_size(WEBCAM_WINDOW)))
@@ -260,6 +246,7 @@ def main() -> None:
                for win in (SCENE_WINDOW, WEBCAM_WINDOW)):
             break
 
+    tracker.close()
     cap.release()
     landmarker.close()
     sfx.close()

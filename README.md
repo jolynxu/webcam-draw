@@ -42,10 +42,17 @@ On macOS, give your terminal camera access in System Settings → Privacy & Secu
 | Clap | A golden star pops onto the top with a flash, a shockwave and a burst of sparkles, and every light flares (once the tree stands). Clap again and it flips round |
 | Snap your fingers | A present pops into being in a burst of glitter where you snapped and drops under the tree (once the tree stands) |
 | Open palm | It starts snowing; snow piles up on the ground, the branches and the presents |
-| Fist, held ~1 s | The tree spins up and swirls back up and away, and the screen goes black again |
+| Fist, held 3.5 s | The tree spins up and swirls back up and away, and the screen goes black again |
 | Hand near an edge of the webcam picture | The camera looks around: left/right orbits round the tree, up/down tilts the view. The middle of the picture is a dead zone, so the other gestures don't move it. With no hand near an edge it drifts back |
 
 Effects build up and stay until you reset.
+
+Hand tracking runs on its own threads at the camera's full frame rate, separate from
+drawing, and always works on the newest frame, so fast moves like claps and quick twirls are
+caught without lag. Hands are followed by position, so they keep their identity when they
+cross. Their landmarks are smoothed without slowing fast moves, and a pose misread for a
+single blurry frame, or a hand lost for a moment, doesn't break a twirl or a held fist.
+The webcam window shows both rates: tracking fps and drawing fps.
 
 The webcam window shows what it sees: a twirling finger leaves a golden comet trail, with a
 ring round the fingertip filling up as the tree grows (then as it lights up). An armed snap
@@ -67,13 +74,15 @@ is steering the camera. In the scene, your fingertip is a glowing sparkle with a
   Torn down, it spins up faster and faster and flings its characters away.
 - The lights follow from the top down: each bulb pops with a few sparks, and ornaments drop onto
   their branches just behind them. When it's fully lit, a sparkle sweeps back up the string.
-- The tree is a 3D fir of seven layered skirts of branches, each with a scalloped, drooping
-  hem. Every character comes from the surface in front of it: rows of branch tips (`v`, and
-  `/` `\` `_` strokes following each row's curve as seen from above) run round each tier, with
-  sparse needles between and dark valleys between the branches. The filled green body is lit
-  from the upper left with a cool moonlit rim, darker in the valleys and under each tier, and
-  each branch is a slightly different green. Its lights cast soft coloured light onto the
-  branches around them, and a gentle shimmer of light ripples across the needles.
+- The tree is a natural 3D fir: about twenty loose whorls of drooping boughs, with smaller ones
+  between them. Each bough is a flat spray of needles that arcs out and down and lifts at the
+  tip, with branchlets in a herringbone and ragged edges, over a shadowed inner crown. Its body
+  is shaded per pixel under the characters: deep greens lit from the upper left with a cool
+  moonlit rim, darker deep in the crown and in the crevices between boughs, with a soft, ragged
+  outline. Every character comes from the bough in front of it: thin strokes along its stem
+  and branchlets as seen on screen, and short needle marks. They are densest where the light
+  falls, and each bough is a slightly different green. Its lights cast soft coloured light
+  onto the branches around them, and a gentle shimmer of light ripples across the needles.
 - Lights, tinsel and ornaments wrap all the way round the tree and turn with it. They fade in
   and out smoothly as they come round the edge, and the ones on the far side glow faintly
   through the branches. Each bulb's glow glides with it rather than stepping from character
@@ -140,12 +149,13 @@ Options:
 ## Files
 
 - `webcam_draw.py`: camera, hand tracking, the two windows and the main loop
+- `tracking.py`: camera capture and hand tracking on their own threads (stable hand ids, landmark smoothing, pose debouncing), feeding the gesture detectors at the camera's frame rate
 - `gestures.py`: hand poses plus twirl, clap, snap and hold detection
 - `hand_overlay.py`: how the hands are drawn (the webcam overlay, and the cursor in the scene)
 - `camera.py`: the orbiting, slightly overhead camera, and steering it from the hand's position
-- `tree3d.py`: the 3D tree model and how it's drawn in ASCII (turned, lit and z-buffered into the character grid)
+- `tree3d.py`: the 3D tree model and how it's drawn (turned, lit and z-buffered at sub-cell resolution into a smooth body and the characters on it)
 - `window_fit.py`: makes the windows resizable on macOS (OpenCV's Cocoa windows don't scale
   their picture on their own)
 - `xmas_scene.py`: the scenery, lights, ornaments, star, presents, snow and their animations
 - `sfx.py`: the synthesized sound effects and the audio mixer
-- `ascii_render.py`: the font glyph atlas, grid rendering over the backdrop, free-moving glyph sprites, the glow, the tree sway and the parallax shift
+- `ascii_render.py`: the font glyph atlas, grid rendering over the backdrop and the tree's body, free-moving glyph sprites, the glow, the tree sway and the parallax shift

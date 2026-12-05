@@ -282,10 +282,20 @@ def _sprite_glow(sp: Sprites, atlas: GlyphAtlas, shape) -> np.ndarray | None:
 
 def compose(atlas: GlyphAtlas, grid: Grid, glow_strength: float = 1.0,
             sprites: Sprites | None = None, under: np.ndarray | None = None,
-            sway: tuple | None = None) -> np.ndarray:
+            sway: tuple | None = None, body: tuple | None = None) -> np.ndarray:
     """Render the grid over the `under` backdrop (float32, same size, or black), bend what's
     on the grid by `sway` (see apply_sway; the backdrop stays put), add the sprites and
-    the glow."""
+    the glow. `body` = (image premultiplied by alpha, alpha, x0, y0) is a smooth layer
+    painted over the backdrop and under the grid's characters (the tree's body)."""
+    if body is not None:
+        H, W = grid.rows * atlas.h, grid.cols * atlas.w
+        under = np.zeros((H, W, 3), np.float32) if under is None else under.copy()
+        bimg, ba, x0, y0 = body
+        h, w = min(bimg.shape[0], H - y0), min(bimg.shape[1], W - x0)
+        reg = under[y0:y0 + h, x0:x0 + w]
+        a = cv2.merge([ba[:h, :w]] * 3)
+        cv2.subtract(reg, cv2.multiply(reg, a), dst=reg)               # reg * (1 - a) + body
+        cv2.add(reg, bimg[:h, :w], dst=reg)
     img = atlas.render(grid.chars, grid.colors, grid.bold, grid.bg if grid.has_bg else None,
                        grid.bgmask, under)
     if sway is not None:

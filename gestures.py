@@ -1,10 +1,17 @@
-"""Hand poses and gesture detectors built on MediaPipe hand landmarks."""
+"""Hand poses and gesture detectors built on MediaPipe hand landmarks.
+
+The detectors run on the tracking thread (see tracking.py) at the camera's frame rate, with
+each frame's capture time, so fast moves (claps, quick twirls) are sampled densely. They
+tolerate the odd frame where MediaPipe loses a hand or misreads its pose in motion blur.
+"""
 
 from __future__ import annotations
 
 import math
 from collections import deque
 from dataclasses import dataclass
+
+import numpy as np
 
 # Landmark indices (MediaPipe hand model)
 WRIST = 0
@@ -16,13 +23,12 @@ FINGER_PIPS = (6, 10, 14, 18)
 INDEX_MCP, MIDDLE_MCP, PINKY_MCP = 5, 9, 17
 
 
-def fingers_up(lm) -> list[bool]:
-    """Return [thumb, index, middle, ring, pinky] extended flags.
-
-    Uses distance-from-wrist so it works regardless of hand rotation.
+def fingers_up(P: np.ndarray) -> list[bool]:
+    """Return [thumb, index, middle, ring, pinky] extended flags from the 21 landmarks
+    (pixels, (21, 2)). Uses distance-from-wrist so it works regardless of hand rotation.
     """
     def d(a, b):
-        return math.hypot(lm[a].x - lm[b].x, lm[a].y - lm[b].y)
+        return math.hypot(P[a, 0] - P[b, 0], P[a, 1] - P[b, 1])
 
     up = []
     # Thumb: tip farther from pinky base than the thumb IP joint is.
@@ -59,42 +65,40 @@ def _dist(a, b) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
-def hands_from_result(result, w: int, h: int) -> list[Hand]:
-    hands: list[Hand] = []
-    seen: set[str] = set()
-    for i, lm in enumerate(result.hand_landmarks):
-        label = str(i)
-        if result.handedness and i < len(result.handedness) and result.handedness[i]:
-            label = result.handedness[i][0].category_name
-        key = label if label not in seen else f"{label}{i}"
-        seen.add(key)
+def palm_of(P: np.ndarray) -> tuple[float, float]:
+    """Palm centre: the mean of the wrist and three knuckles (pixels)."""
+    k = P[[WRIST, INDEX_MCP, MIDDLE_MCP, PINKY_MCP]].mean(0)
+    return float(k[0]), float(k[1])
 
-        def px(j):
-            return (lm[j].x * w, lm[j].y * h)
 
-        knuckles = [px(WRIST), px(INDEX_MCP), px(MIDDLE_MCP), px(PINKY_MCP)]
-        palm = (sum(p[0] for p in knuckles) / 4, sum(p[1] for p in knuckles) / 4)
-        size = max(_dist(px(WRIST), px(MIDDLE_MCP)), 1.0)
-        hands.append(Hand(key, classify_pose(fingers_up(lm)), px(INDEX_TIP), palm, px(WRIST), size,
-                          px(THUMB_TIP), px(MIDDLE_TIP)))
-    return hands
+def make_hand(key: str, pose: str, P: np.ndarray) -> Hand:
+    """A Hand from its 21 landmarks in pixels (21, 2)."""
+    def px(j):
+        return float(P[j, 0]), float(P[j, 1])
+
+    size = max(_dist(px(WRIST), px(MIDDLE_MCP)), 1.0)
+    return Hand(key, pose, px(INDEX_TIP), palm_of(P), px(WRIST), size, px(THUMB_TIP), px(MIDDLE_TIP))
 
 
 class TwirlDetector:
     """Turns circular index-finger motion into 'progress' (fraction of the tree to light)."""
 
-    def __init__(self, window: float = 0.8, min_radius: float = 0.22, turns_for_full: float = 3.0):
+    def __init__(self, window: float = 0.8, min_radius: float = 0.2, turns_for_full: float = 3.0,
+                 grace: float = 0.3):
         self.window = window
         self.min_radius = min_radius
         self.turns_for_full = turns_for_full
+        self.grace = grace            # a lost or misread hand this briefly doesn't break the loop
         self.hist: deque[tuple[float, float, float]] = deque()
         self.prev_angle: float | None = None
         self.trend = 0.0
+        self.lost_at: float | None = None
 
     def reset(self) -> None:
         self.hist.clear()
         self.prev_angle = None
         self.trend = 0.0
+        self.lost_at = None
 
     @property
     def trail(self) -> list[tuple[float, float]]:
@@ -107,8 +111,13 @@ class TwirlDetector:
 
     def update(self, t: float, hand: Hand | None) -> float:
         if hand is None or hand.pose != "point":
-            self.reset()
+            if self.lost_at is None:
+                self.lost_at = t
+            elif t - self.lost_at > self.grace:
+                self.reset()
             return 0.0
+        gap = self.lost_at is not None                 # back after a dropout: bridge it
+        self.lost_at = None
         self.hist.append((t, *hand.tip))
         while self.hist and t - self.hist[0][0] > self.window:
             self.hist.popleft()
@@ -122,7 +131,7 @@ class TwirlDetector:
         sy = math.sqrt(sum((p[2] - cy) ** 2 for p in self.hist) / n)
         dx, dy = hand.tip[0] - cx, hand.tip[1] - cy
         # Ignore jitter and straight-line motion: need a real loop.
-        if math.hypot(dx, dy) < self.min_radius * hand.size or min(sx, sy) < 0.12 * hand.size:
+        if math.hypot(dx, dy) < self.min_radius * hand.size or min(sx, sy) < 0.1 * hand.size:
             self.prev_angle = None
             return 0.0
 
@@ -132,7 +141,7 @@ class TwirlDetector:
             return 0.0
         d = (angle - self.prev_angle + math.pi) % (2 * math.pi) - math.pi
         self.prev_angle = angle
-        if abs(d) > 1.5:
+        if abs(d) > (2.6 if gap else 1.5):            # a jump, not a turn
             return 0.0
         self.trend = 0.8 * self.trend + 0.2 * d
         if d * self.trend <= 0:      # only count motion that keeps going the same way
@@ -143,8 +152,8 @@ class TwirlDetector:
 class ClapDetector:
     """Two palms that were apart come together quickly."""
 
-    def __init__(self, open_dist: float = 2.0, closed_dist: float = 1.0,
-                 window: float = 0.5, cooldown: float = 0.8):
+    def __init__(self, open_dist: float = 1.7, closed_dist: float = 1.15,
+                 window: float = 0.6, cooldown: float = 0.7):
         self.open_dist = open_dist
         self.closed_dist = closed_dist
         self.window = window
@@ -173,11 +182,15 @@ class ClapDetector:
                 return self._fire(t)
             return False
 
-        # MediaPipe often drops one hand as the palms overlap: count that as a clap.
-        if (self.last_pair and t - self.last_pair[0] < 0.2 and self.last_pair[1] < 2.2
-                and len(self.hist) >= 2 and self.hist[-1][1] < self.hist[-2][1]   # was closing
+        # MediaPipe often drops one hand (or both) as the palms meet: if they were closing in
+        # fast and close when it lost them, count that as a clap. A quick clap covers a hand
+        # width or more per frame, so judge by where they were headed, not just the last gap.
+        if (self.last_pair and t - self.last_pair[0] < 0.25 and len(self.hist) >= 2
                 and was_open and t >= self.ready_at):
-            return self._fire(t)
+            (t0, d0), (t1, d1) = self.hist[-2], self.hist[-1]
+            v = (d1 - d0) / max(1e-3, t1 - t0)                     # hand sizes / s (< 0: closing)
+            if v < 0 and (d1 < 2.6 or d1 + v * (t - t1) * 1.5 < self.closed_dist):
+                return self._fire(t)
         return False
 
 
@@ -229,16 +242,20 @@ class SnapDetector:
 class HoldTimer:
     """Fires once when a condition has been held for `duration` seconds."""
 
-    def __init__(self, duration: float):
+    def __init__(self, duration: float, grace: float = 0.4):
         self.duration = duration
+        self.grace = grace            # a blip this short (a misread frame) doesn't restart it
         self.since: float | None = None
         self.fired = False
+        self.last_active = -1e9
 
     def update(self, t: float, active: bool) -> bool:
         if not active:
-            self.since = None
-            self.fired = False
+            if t - self.last_active > self.grace:
+                self.since = None
+                self.fired = False
             return False
+        self.last_active = t
         if self.since is None:
             self.since = t
         if not self.fired and t - self.since >= self.duration:

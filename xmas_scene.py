@@ -30,7 +30,7 @@ import numpy as np
 
 from ascii_render import FIRST, N_GLYPHS, Grid, Sprites, _add_glow, shift_rows
 from camera import COL_PER_UNIT, Camera
-from tree3d import K_HEM, K_RIM, K_SOIL, TreeModel, line_glyphs, visible
+from tree3d import K_HEM, K_RIM, K_SOIL, SX, SY, TreeModel, line_glyphs, visible
 
 
 def rgb(r: float, g: float, b: float) -> tuple[float, float, float]:
@@ -597,14 +597,12 @@ class Scene:
         r.version = key
         self.raster = r
         chars, colors, mask = self._layer()
-        bg = np.zeros((R, C, 3), np.float32)
         bold = np.zeros((R, C), bool)
         chars[r.rr, r.cc] = r.chars % N_GLYPHS
         bold[r.rr, r.cc] = r.chars >= N_GLYPHS
         colors[r.rr, r.cc] = r.colors
-        bg[r.rr, r.cc] = r.bg
         mask = r.mask
-        self.tree, self.tree_bg, self.tree_bold = (chars, colors, mask), bg, bold
+        self.tree, self.tree_bold = (chars, colors, mask), bold
         if not hasattr(self, "tree_wave"):
             rr, cc = np.mgrid[0:R, 0:C].astype(np.float32)
             self.tree_wave = (cc * 0.09 - rr * 0.05)[..., None]     # phase of the wind shimmer
@@ -644,7 +642,7 @@ class Scene:
         j = self.sj[:, wi]
         H = m.H
         self.fl = {
-            "r": r.rr, "c": r.cc, "glyph": r.chars, "color": r.colors, "bg": r.bg,
+            "r": r.rr, "c": r.cc, "glyph": r.chars, "color": r.colors,
             "delay": m.delay[wi] * (1.0 - self.FLIGHT), "end": m.delay[wi] * (1.0 - self.FLIGHT) + self.FLIGHT,
             "phi": m.phi[wi], "rho": m.rho[wi], "y": P[:, 1],
             "rho0": m.rho[wi] + 0.30 * H + 0.10 * H * j[1],
@@ -1272,6 +1270,42 @@ class Scene:
         return (offset, (self.cx - half) * cell_w, (self.cx + half) * cell_w,
                 r0 * cell_h, self.tub_top_row * cell_h)
 
+    def tree_layer(self, cell_w: int, cell_h: int):
+        """The tree's smooth body for this frame, to be painted under the grid: (image
+        premultiplied by alpha, alpha, x0, y0) in pixels, or None while there's no tree.
+        Built at sub-cell resolution (lit, shimmering, snowed on and lit by the bulbs like the
+        characters on it) and upsampled smoothly."""
+        r = self.raster
+        if self.build <= 0 or r is None or r.body is None:
+            return None
+        r0, c0, nr, nc = r.box
+        hs, ws = nr * SY, nc * SX
+        t = self.now
+        if getattr(self, "_sub_wave", (None,))[0] != r.box:
+            yy, xx = np.mgrid[0:hs, 0:ws].astype(np.float32)
+            self._sub_wave = (r.box, (c0 + (xx + 0.5) / SX) * 0.09 - (r0 + (yy + 0.5) / SY) * 0.05)
+        shimmer = 1.0 + 0.07 * np.sin(t * 1.3 - self._sub_wave[1]) * (0.5 + 0.5 * math.sin(t * 0.31))
+        alpha = r.alpha
+        img = r.body * (getattr(self, "_tree_lit", 1.0) * shimmer)[..., None]
+        if self.tree_snow > 0:
+            cap = np.clip((self.tree_snow * r.sub_up - r.sub_thr) / 0.12, 0, 1)
+            cap = (cap * cap * (3 - 2 * cap) * 0.85)[..., None]
+            img = img * (1 - cap) + np.array(scale(SNOW, 0.62), np.float32) * (alpha[..., None] * cap)
+        if getattr(self, "_spill", None) is not None:
+            halo = cv2.resize(self._spill[r0:r0 + nr, c0:c0 + nc], (ws, hs), interpolation=cv2.INTER_LINEAR)
+            img = img + halo * (0.4 * alpha)[..., None]
+        if self.fs is not None:                          # swirling in or out: only what's there,
+            f = self.fl                                  # each cell fading in as its character lands
+            settle = np.clip((self.fs - 0.82) / 0.18, 0, 1)
+            cell = np.zeros((self.R, self.C), np.float32)
+            cell[f["r"], f["c"]] = settle * settle
+            land = cv2.resize(cell[r0:r0 + nr, c0:c0 + nc], (ws, hs), interpolation=cv2.INTER_LINEAR)
+            img = img * land[..., None]
+            alpha = alpha * land
+        size = (nc * cell_w, nr * cell_h)
+        return (cv2.resize(img, size, interpolation=cv2.INTER_LINEAR),
+                cv2.resize(alpha, size, interpolation=cv2.INTER_LINEAR), c0 * cell_w, r0 * cell_h)
+
     # ================================================================ draw
 
     def light_mode(self) -> tuple[str, str, float]:
@@ -1340,9 +1374,12 @@ class Scene:
             # A soft gust of light ripples across the needles now and then.
             shimmer = 1.0 + 0.07 * np.sin(t * 1.3 - self.tree_wave) * (0.5 + 0.5 * math.sin(t * 0.31))
             tinted = np.minimum(colors * lit * shimmer, 255) * (1 - cap) + np.array(SNOW, np.float32) * cap
-            body = self.tree_bg * lit * shimmer * (1 - cap) + np.array(scale(SNOW, 0.62), np.float32) * cap
             glyphs = np.where(snowy & (chars == 0), np.uint8(ord("~") - FIRST), chars) if snowy.any() else chars
-            grid.blit(on, glyphs, tinted, self.tree_bold, body)
+            # The body itself is painted per pixel under the grid (see tree_layer), so the
+            # tree's cells have no background of their own: whatever was there is covered.
+            grid.blit(on, glyphs, tinted, self.tree_bold)
+            grid.bgmask[on] = False
+            self._tree_lit = lit
             if not self.dismantling and self.fs is not None:
                 # A white flash ripples up the tree as characters land.
                 f = self.fl
@@ -1420,9 +1457,9 @@ class Scene:
                     and on[o.r, o.c]):
                 self._draw_ornament(grid, o, t)
 
+        self._spill = None
         if spill is not None and spill.any():            # coloured light pooling on the needles
-            halo = cv2.GaussianBlur(spill, (0, 0), sigmaX=1.6, sigmaY=0.9)
-            grid.bg[on] += halo[on] * 0.4
+            self._spill = cv2.GaussianBlur(spill, (0, 0), sigmaX=1.6, sigmaY=0.9)     # (tree_layer)
 
         # --- presents in front, snow, star
         for p in order:
@@ -1621,8 +1658,7 @@ class Scene:
         glow = spark * ((1 - k) * 0.16) * a
         sparkle = _gidx(".+*+")[(f["phase"][sel] + int(t * 14)) % 4] + N_GLYPHS
         idx = np.where(s < 0.55, sparkle, f["glyph"][sel])
-        settle = np.clip((s - 0.82) / 0.18, 0, 1)            # its body colour fades in as it lands
-        add(x, y, idx, col, glow, f["bg"][sel] * (settle * settle * alpha)[:, None])
+        add(x, y, idx, col, glow)                             # (its body fades in: tree_layer)
 
         for n, d in enumerate((0.035, 0.07, 0.105)):          # motion-blur trail
             st = np.clip(s - back * d, 0, 1)
